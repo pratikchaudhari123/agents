@@ -7,9 +7,12 @@ class Workers:
         self.stop = threading.Event()
         with closing(self.db()) as c, c:
             c.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, role TEXT, mission TEXT, status TEXT, result TEXT, created REAL)")
+            if "kind" not in {row[1] for row in c.execute("pragma table_info(jobs)")}:
+                c.execute("alter table jobs add column kind text not null default 'analysis'")
+            c.execute("CREATE TABLE IF NOT EXISTS job_retries(parent TEXT PRIMARY KEY, child TEXT UNIQUE NOT NULL)")
     def db(self):
         return sqlite3.connect(self.path, timeout=15)
-    def submit(self, role, mission):
+    def submit(self, role, mission, kind="analysis"):
         if not role.strip() or not mission.strip() or len(mission)>8000:
             raise ValueError("Invalid worker mission")
         ident=uuid.uuid4().hex
@@ -17,19 +20,49 @@ class Workers:
             c.execute("BEGIN IMMEDIATE")
             if c.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]>=20:
                 raise RuntimeError("Worker queue full")
-            c.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?)",(ident,role[:100],mission,"queued","",time.time()))
+            c.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)",(ident,role[:100],mission,"queued","",time.time(),kind))
         return ident
     def list(self):
         with closing(self.db()) as c:
             return c.execute("SELECT id,role,status,result FROM jobs ORDER BY created DESC LIMIT 30").fetchall()
+    def retryable(self):
+        with closing(self.db()) as c:
+            return [row[0] for row in c.execute("""
+                SELECT id FROM jobs WHERE status IN ('failed','interrupted')
+                AND kind IN ('analysis','web','research')
+                AND id NOT IN (SELECT parent FROM job_retries)
+                AND id NOT IN (SELECT child FROM job_retries)
+                ORDER BY created DESC LIMIT 30
+            """)]
+
+    def retry(self, parent):
+        ident = uuid.uuid4().hex
+        with closing(self.db()) as c, c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("""
+                SELECT role, mission, kind FROM jobs WHERE id=?
+                AND status IN ('failed','interrupted') AND kind IN ('analysis','web','research')
+                AND id NOT IN (SELECT parent FROM job_retries)
+                AND id NOT IN (SELECT child FROM job_retries)
+            """, (parent,)).fetchone()
+            if not row:
+                raise ValueError("This mission is no longer eligible for a retry.")
+            if c.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0] >= 20:
+                raise ValueError("The worker queue is full.")
+            role, mission, kind = row
+            c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?)",
+                      (ident, role, mission, "queued", "", time.time(), kind))
+            c.execute("INSERT INTO job_retries VALUES (?,?)", (parent, ident))
+        return ident
+
     def step(self):
         with closing(self.db()) as c, c:
             c.execute("BEGIN IMMEDIATE")
-            row=c.execute("SELECT id,role,mission FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+            row=c.execute("SELECT id,role,mission,kind FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
             if not row: return False
             c.execute("UPDATE jobs SET status='running' WHERE id=?",(row[0],))
         try:
-            result=self.invoke(row[1],row[2])
+            result=self.invoke(row[1],row[2],row[3])
             status="completed"
         except Exception as e:
             result=type(e).__name__

@@ -3,3 +3,16 @@
 __pycache__/
 *.pyc
 .jarvis/
+
+# Generated BTC assessment dashboard snapshot
+/static/btc-ai-summary.json
+/static/btc-learning-summary.json
+/static/btc-logic-review.json
+/static/btc-desk-summary.json
+/static/btc-balanced-review.json
+/static/btc-recent-training.json
+/static/btc-paper-ledger.json
+/static/btc-cost-review.json
+/static/btc-minute-summary.json
+/static/btc-quant-summary.json
+/static/btc-strategy-summary.json

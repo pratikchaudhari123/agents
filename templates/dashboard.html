@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="jarvis-token" content="{{ token }}">
+  <title>Krishna Jarvis</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+  <script defer src="{{ url_for('static', filename='dashboard.js') }}"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
+      <a class="brand" href="#home"><span class="brand-mark">K</span><span>Krishna Jarvis<small>Personal workspace</small></span></a>
+      <nav id="navigation" aria-label="Sections"></nav>
+      <div class="sidebar-foot"><span class="status-dot"></span><div>Local workspace<small>127.0.0.1:8765</small></div></div>
+    </aside>
+    <div class="app">
+      <header class="topbar">
+        <button id="menu" class="icon-button mobile" type="button" aria-expanded="false" aria-controls="sidebar" aria-label="Toggle navigation">☰</button>
+        <div class="breadcrumb"><span>Workspace</span><span aria-hidden="true">/</span><strong id="section-name">Home</strong></div>
+        <div class="top-actions"><span id="connection" class="connection" role="status">Connecting</span><a href="#approvals" class="icon-button" aria-label="Approvals" id="approval-link">◇</a><button class="icon-button" id="theme" type="button" aria-label="Toggle color mode">◐</button><span class="avatar" aria-label="Owner workspace">K</span></div>
+      </header>
+      <main id="main" tabindex="-1" aria-busy="true"></main>
+      <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+    </div>
+  </div>
+  <noscript>Enable JavaScript to use the Jarvis dashboard.</noscript>
+</body>
+</html>
