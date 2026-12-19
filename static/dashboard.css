@@ -162,3 +162,31 @@ textarea,input,select{color:var(--text);background:var(--surface);border:1px sol
 .btc-loss{color:var(--red)}.btc-gain{color:var(--green)}
 .btc-evidence-counts{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:12px}
 @media(max-width:600px){.btc-evidence-counts{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+.workspace-shell {
+  min-width: 0;
+}
+
+.workspace-frame {
+  display: block;
+  width: 100%;
+  height: max(640px, calc(100dvh - 190px));
+  margin-top: 12px;
+  border: 1px solid var(--border, #26364d);
+  border-radius: 12px;
+  background: #080c15;
+}
+
+.workspace-picker {
+  margin-bottom: 12px;
+}
+
+.development-mission {margin-block:8px;}
+.development-mission-summary {display:inline-flex;vertical-align:middle;flex-wrap:wrap;gap:8px 12px;align-items:center;max-width:94%;overflow-wrap:anywhere;}
+.development-mission-meta {display:inline-flex;align-items:center;flex-wrap:wrap;gap:7px;}
+
+.market-report-text h4 {margin:1rem 0 .2rem;color:var(--text);font-size:1rem;}
+.market-report-text p,.market-report-text li {overflow-wrap:anywhere;line-height:1.55;}
+.market-report-bullets {padding-inline-start:1.4rem;list-style:disc;}
+
+[data-workspace-view="sales-agent"] .workspace-frame { background: #f8fafc; border-color: #e2e8f0; }

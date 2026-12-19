@@ -1,6 +1,7 @@
 """Local BTC analyst desk, coordinated by the existing BTC monitor."""
 import json
 import math
+import sqlite3
 from statistics import median, pstdev
 import time
 
@@ -39,8 +40,11 @@ def review(conn, market, historical, now):
                 liquidity[key] = market[key]
         if market.get("bid") and market.get("ask"):
             liquidity["Bid/ask spread (bps)"] = round(20000*(market["ask"]-market["bid"])/(market["ask"]+market["bid"]),3)
-    scored, hits, brier = conn.execute("""SELECT count(actual),sum((probability>=.5)=actual),
-        avg((probability-actual)*(probability-actual)) FROM btc_learning_predictions""").fetchone()
+    try:
+        scored, hits, brier = conn.execute("""SELECT count(actual),sum((probability>=.5)=actual),
+            avg((probability-actual)*(probability-actual)) FROM btc_learning_predictions""").fetchone()
+    except sqlite3.OperationalError:
+        scored, hits, brier = 0, None, None
     logic = {}
     try:
         with (ASSETS/"btc-logic-review.json").open() as stream:
@@ -64,18 +68,43 @@ def review(conn, market, historical, now):
                {"Matches":historical["matches"],**{f"{n} min median %":x for n,x in
                 historical["median_return_pct"].items()}} if historical else None),
         report("Forecast auditor","Check realized direction and calibration",
-               {"Scored forecasts":scored,"Correct":hits,"Brier":round(brier,4)} if scored else None),
+               {"Scored forecasts":scored,"Correct":hits,"Brier":round(brier,4)} if scored and brier is not None else None),
         report("Cost analyst","Check past paper execution economics",logic),
         report("Feed auditor","Check freshness and candle continuity",
                {"Fresh minute bars":fresh,"Contiguous recent bars":len(contiguous),"Delta ticker verified":bool(market)}),
     ]
 
 
-def run(conn, market=None, historical=None):
+def persisted_market(conn, now):
+    # Reuse the existing authorized Delta stream; no network request or stale REST fallback.
+    try:
+        # The compact Delta ticker carries its documented ticker publish timestamp in ts,
+        # stored as server_time_us. Do not borrow other channels' server timestamps.
+        row=conn.execute("""WITH ticks AS (
+            SELECT bid_price,ask_price,funding_rate,open_interest,received_at_utc_us,
+                COALESCE(exchange_time_us,CASE WHEN channel='ticker' THEN server_time_us END) AS venue
+            FROM btc_market_events INDEXED BY btc_market_events_received
+            WHERE instrument='BTCUSD' AND channel IN ('ticker','ob_l1')
+            AND received_at_utc_us BETWEEN ? AND ? AND bid_price>0 AND ask_price>=bid_price
+            )
+            SELECT bid_price,ask_price,funding_rate,open_interest,received_at_utc_us,venue FROM ticks
+            WHERE venue BETWEEN ? AND ? AND received_at_utc_us-venue BETWEEN 0 AND 15000000
+            ORDER BY received_at_utc_us DESC LIMIT 1""",
+            (int((now-60)*1e6),int(now*1e6),int((now-60)*1e6),int(now*1e6))).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return dict(zip(("bid","ask","funding","open_interest","received_us","exchange_us"),row)) if row else None
+
+
+def run_local(conn):
+    return run(conn, persisted_market(conn,time.time()), local=True)
+
+
+def run(conn, market=None, historical=None, local=False):
     now = time.time()
     analysts = review(conn,market,historical,now)
     feed = analysts[-1]["evidence"]
-    result = {"lead":"BTC Research Lead","at":now,"decision":"NO TRADE",
+    result = {"lead":"BTC Research Lead","at":now,"decision":"NO TRADE","local_only":local,
               "state":"running" if feed["Fresh minute bars"] and market else "limited",
               "observations":sum(bool(a["evidence"]) for a in analysts),"analysts":analysts}
     atomic_json(ASSETS/"btc-desk-summary.json",result)

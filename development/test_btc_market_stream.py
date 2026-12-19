@@ -1,7 +1,9 @@
 from contextlib import closing
 import json
 from pathlib import Path
+import signal
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
@@ -26,6 +28,10 @@ from btc_market_stream import (
 
 
 class DeltaMarketStreamTests(unittest.TestCase):
+    def test_writer_batch_window_is_bounded_to_one_second(self):
+        self.assertGreater(stream.FLUSH_SECONDS, 0)
+        self.assertLessEqual(stream.FLUSH_SECONDS, 1.0)
+
     def test_subscription_uses_public_btc_market_channels(self):
         channels = subscription()["payload"]["channels"]
         names = {item["name"] for item in channels}
@@ -85,6 +91,33 @@ class DeltaMarketStreamTests(unittest.TestCase):
             self.assertEqual(summary["gaps"], 1)
             self.assertGreater(summary["storage"]["database_bytes"], 0)
             self.assertEqual(summary["storage"]["events_24h"], 1)
+
+    def test_supervisor_health_separates_running_workers_from_retained_last_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "market.db"
+            with closing(sqlite3.connect(database)) as conn, conn:
+                initialize(conn)
+                conn.execute("""CREATE TABLE btc_worker_supervisor_health(
+                    id INTEGER PRIMARY KEY,state TEXT,updated_at_utc REAL,children_json TEXT,
+                    restart_counts_json TEXT,last_error TEXT)""")
+                children = {name: "running" for name in (
+                    "market_stream", "minute_candles", "openai_research", "paper_learning")}
+                conn.execute("INSERT INTO btc_worker_supervisor_health VALUES(1,'running',1,?,?,?)",
+                    (json.dumps(children), json.dumps({"openai_research": 1}),
+                     "openai_research exited with status -15"))
+            recovered = stream_summary(database)["supervisor"]
+            self.assertTrue(recovered["worker_healthy"])
+            self.assertFalse(recovered["error_present"])
+            self.assertTrue(recovered["last_error_present"])
+            self.assertEqual(recovered["last_error"], "openai_research exited with status -15")
+
+            with closing(sqlite3.connect(database)) as conn, conn:
+                children["openai_research"] = "stopped"
+                conn.execute("UPDATE btc_worker_supervisor_health SET state='degraded',children_json=?",
+                    (json.dumps(children),))
+            degraded = stream_summary(database)["supervisor"]
+            self.assertFalse(degraded["worker_healthy"])
+            self.assertTrue(degraded["error_present"])
 
     def test_reconnect_gap_records_first_post_reconnect_exchange_time(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -180,14 +213,41 @@ class DeltaMarketStreamTests(unittest.TestCase):
                     self.callbacks["on_close"](self,1000,"fixture end")
                     state["alive"] = False
 
+            active=[]
             with patch("btc_market_stream.sqlite3.connect", wraps=sqlite3.connect) as connect:
-                run_market_stream(database,alive=lambda:state["alive"],socket_factory=FakeSocket)
+                run_market_stream(database,alive=lambda:state["alive"],socket_factory=FakeSocket,
+                                  set_active_socket=active.append)
             report=stream_summary(database)
             self.assertEqual(state["sent"][0]["type"],"subscribe")
             self.assertEqual(report["persisted_events"],3)
             self.assertEqual(report["state"],"disconnected")
             self.assertEqual(report["gaps"],1)
+            self.assertEqual(len(active),2)
+            self.assertIsInstance(active[0],FakeSocket)
+            self.assertIsNone(active[1])
             self.assertLessEqual(connect.call_count,4)
+
+    def test_process_shutdown_signal_closes_socket_and_exits_drain_loop(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database=Path(folder)/"market.db"
+            with closing(sqlite3.connect(database)) as conn, conn:
+                conn.execute("CREATE TABLE btc_specialist(id INTEGER PRIMARY KEY,monitoring INTEGER)")
+                conn.execute("INSERT INTO btc_specialist VALUES (1,1)")
+            handlers={}
+            socket_state={"closed":False}
+            class ActiveSocket:
+                def close(self):
+                    socket_state["closed"]=True
+            def run(path, *, alive, set_active_socket):
+                set_active_socket(ActiveSocket())
+                handlers[signal.SIGTERM](signal.SIGTERM,None)
+                self.assertFalse(alive())
+                self.assertTrue(socket_state["closed"])
+                set_active_socket(None)
+            with patch.object(sys,"argv",["btc_market_stream.py","--database",str(database)]), \
+                    patch.object(stream.signal,"signal",side_effect=lambda sig,handler:handlers.update({sig:handler})), \
+                    patch.object(stream,"run_market_stream",side_effect=run):
+                stream.main()
 
     def test_graceful_disconnect_waits_for_transient_storage_retry(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -264,7 +324,7 @@ class DeltaMarketStreamTests(unittest.TestCase):
             self.assertEqual(state["attempts"],2)
             self.assertEqual(stream_summary(database)["persisted_events"],1)
 
-    def test_writer_reconnects_and_keeps_a_failed_batch_until_committed(self):
+    def test_writer_retries_sqlite_busy_without_reconnecting_market_feed(self):
         with tempfile.TemporaryDirectory() as folder:
             database = Path(folder) / "market.db"
             with closing(sqlite3.connect(database)) as conn, conn:
@@ -274,15 +334,20 @@ class DeltaMarketStreamTests(unittest.TestCase):
             events, stop, reconnect = Queue(maxsize=10), threading.Event(), threading.Event()
             events.put(event)
             original = stream.persist_batch
+            real_connect = sqlite3.connect
             attempts = {"count":0}
 
             def fail_once(*args, **kwargs):
                 attempts["count"] += 1
                 if attempts["count"] == 1:
-                    raise sqlite3.OperationalError("temporary fixture failure")
+                    raise sqlite3.OperationalError("database is locked")
                 return original(*args, **kwargs)
 
-            with patch("btc_market_stream.persist_batch", side_effect=fail_once), redirect_stderr(StringIO()):
+            with patch.object(stream, "MARKET_BUSY_RETRY_ENABLED", True), \
+                    patch("btc_market_stream.persist_batch", side_effect=fail_once), \
+                    patch("btc_market_stream.sqlite3.connect", wraps=real_connect) as connect, \
+                    patch("btc_market_stream.time.sleep", return_value=None), \
+                    redirect_stderr(StringIO()):
                 writer = threading.Thread(target=stream._writer,
                     args=(database, events, stop, reconnect), daemon=True)
                 writer.start()
@@ -290,9 +355,44 @@ class DeltaMarketStreamTests(unittest.TestCase):
                 stop.set()
                 writer.join(timeout=3)
             self.assertFalse(writer.is_alive())
-            self.assertTrue(reconnect.is_set())
+            self.assertFalse(reconnect.is_set())
+            self.assertEqual(connect.call_count, 1)
             self.assertGreaterEqual(attempts["count"],2)
             with closing(sqlite3.connect(database)) as conn:
+                self.assertEqual(conn.execute("SELECT count(*) FROM btc_market_events").fetchone()[0],1)
+
+    def test_writer_retries_busy_database_connection_without_reconnecting_feed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "market.db"
+            with closing(sqlite3.connect(database)) as conn, conn:
+                initialize(conn)
+            event = normalize_message({"type":"trades", "sy":"BTCUSD", "p":"68000",
+                "s":1, "t":1775800366578410, "trade_id":"connect-retry"})
+            events, stop, reconnect = Queue(maxsize=10), threading.Event(), threading.Event()
+            events.put(event)
+            real_connect = sqlite3.connect
+            attempts = {"count":0}
+
+            def busy_once(*args, **kwargs):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                return real_connect(*args, **kwargs)
+
+            with patch.object(stream, "MARKET_BUSY_RETRY_ENABLED", True), \
+                    patch("btc_market_stream.sqlite3.connect", side_effect=busy_once), \
+                    patch("btc_market_stream.time.sleep", return_value=None), \
+                    redirect_stderr(StringIO()):
+                writer = threading.Thread(target=stream._writer,
+                    args=(database, events, stop, reconnect), daemon=True)
+                writer.start()
+                events.join()
+                stop.set()
+                writer.join(timeout=3)
+            self.assertFalse(writer.is_alive())
+            self.assertFalse(reconnect.is_set())
+            self.assertEqual(attempts["count"],2)
+            with closing(real_connect(database)) as conn:
                 self.assertEqual(conn.execute("SELECT count(*) FROM btc_market_events").fetchone()[0],1)
 
     def test_standalone_worker_requires_existing_database_and_owner_enable_flag(self):

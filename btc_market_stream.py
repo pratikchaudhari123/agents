@@ -6,8 +6,10 @@ import fcntl
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from queue import Empty, Full, Queue
+import signal
 import sqlite3
 import sys
 import threading
@@ -20,8 +22,10 @@ URL = "wss://public-socket.india.delta.exchange"
 SYMBOL = "BTCUSD"
 QUEUE_SIZE = 8192
 BATCH_SIZE = 256
-FLUSH_SECONDS = .2
+FLUSH_SECONDS = 1.0
 MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024
+# Keep the currently deployed reconnect policy until an operator opts in.
+MARKET_BUSY_RETRY_ENABLED = os.getenv("JARVIS_BTC_MARKET_BUSY_RETRY_ENABLED") == "1"
 CHANNELS = (
     {"name": "ticker", "symbols": [SYMBOL]},
     {"name": "trades", "symbols": [SYMBOL]},
@@ -393,9 +397,13 @@ def stream_summary(database):
             row = conn.execute("""SELECT state,updated_at_utc,children_json,restart_counts_json,last_error
                 FROM btc_worker_supervisor_health WHERE id=1""").fetchone()
             if row:
+                children = json.loads(row[2])
+                healthy = row[0] == "running" and bool(children) and all(
+                    state == "running" for state in children.values())
                 supervisor = {"state":row[0],"updated_at_utc":row[1],
-                    "children":json.loads(row[2]),"restart_counts":json.loads(row[3]),
-                    "error_present":bool(row[4])}
+                    "children":children,"restart_counts":json.loads(row[3]),
+                    "worker_healthy":healthy,"error_present":not healthy,
+                    "last_error_present":bool(row[4]),"last_error":row[4]}
         cutoff=int((time.time()-86400)*1_000_000)
         day_events,day_payload=conn.execute("""SELECT count(*),coalesce(sum(length(payload)),0)
             FROM btc_market_events WHERE received_at_utc_us>=?""",(cutoff,)).fetchone()
@@ -425,9 +433,26 @@ def _record_storage_error(database, error):
         pass
 
 
+def _error_label(error):
+    if isinstance(error, sqlite3.Error):
+        return f"{type(error).__name__}/{getattr(error, 'sqlite_errorname', 'SQLITE_ERROR')}"
+    return type(error).__name__
+
+
+def _is_sqlite_busy(error):
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return True
+    message = str(error).lower()
+    return "database is locked" in message or "database is busy" in message
+
+
 def _writer(database, events, stop, reconnect_requested):
     batch=[]
     writer_conn=None
+    busy_delay=.1
     try:
         while not stop.is_set() or not events.empty() or batch:
             if writer_conn is None:
@@ -440,8 +465,16 @@ def _writer(database, events, stop, reconnect_requested):
                     if writer_conn is not None:
                         writer_conn.close()
                         writer_conn=None
-                    print("BTC market storage unavailable; waiting to reconnect:",type(error).__name__,file=sys.stderr,flush=True)
-                    reconnect_requested.set()
+                    if _is_sqlite_busy(error):
+                        if MARKET_BUSY_RETRY_ENABLED:
+                            print("BTC storage connection is busy; retrying without reconnecting market feed:",
+                                  _error_label(error),file=sys.stderr,flush=True)
+                            time.sleep(busy_delay)
+                            busy_delay=min(5.0,busy_delay*2)
+                            continue
+                    print("BTC market storage unavailable; waiting to reconnect:",_error_label(error),file=sys.stderr,flush=True)
+                    if not MARKET_BUSY_RETRY_ENABLED:
+                        reconnect_requested.set()
                     _record_storage_error(database,error)
                     time.sleep(1)
                     continue
@@ -460,9 +493,16 @@ def _writer(database, events, stop, reconnect_requested):
                 if shutil.disk_usage(Path(database).parent).free < MIN_FREE_BYTES:
                     raise OSError("BTC event store paused below the 2 GiB free-space reserve")
                 persist_batch(database,batch,events.qsize(),reconnect_requested,_connection=writer_conn)
+                busy_delay=.1
             except Exception as error:
-                print("BTC market storage unavailable; retaining queued batch:",type(error).__name__,file=sys.stderr,flush=True)
-                reconnect_requested.set()
+                print("BTC market storage unavailable; retaining queued batch:",_error_label(error),file=sys.stderr,flush=True)
+                if _is_sqlite_busy(error):
+                    if MARKET_BUSY_RETRY_ENABLED:
+                        time.sleep(busy_delay)
+                        busy_delay=min(5.0,busy_delay*2)
+                        continue
+                if not MARKET_BUSY_RETRY_ENABLED:
+                    reconnect_requested.set()
                 try:
                     writer_conn.close()
                 except sqlite3.Error:
@@ -479,7 +519,7 @@ def _writer(database, events, stop, reconnect_requested):
             writer_conn.close()
 
 
-def _run_market_stream(database, alive=lambda: True, socket_factory=None):
+def _run_market_stream(database, alive=lambda: True, socket_factory=None, set_active_socket=None):
     """Run one public Delta stream; database writes are batched off the socket thread."""
     path=Path(database).resolve()
     lock_path=path.parent/"btc-market-stream.lock"
@@ -562,12 +602,17 @@ def _run_market_stream(database, alive=lambda: True, socket_factory=None):
                 events.put({"_control":"disconnected","at":time.time(),
                             "error":last_error["text"] or None})
             ws=socket_factory(URL,on_open=on_open,on_message=on_message,on_error=on_error,on_close=on_close)
+            if set_active_socket is not None:
+                set_active_socket(ws)
             reconnect_requested.clear()
             try:
                 ws.run_forever(ping_interval=30,ping_timeout=5,ping_payload="ping")
             except (OSError,RuntimeError,ValueError) as error:
                 last_error["text"]=str(error)[:200]
                 events.put({"_control":"error","at":time.time(),"error":last_error["text"]})
+            finally:
+                if set_active_socket is not None:
+                    set_active_socket(None)
             if not alive():
                 break
             duration=time.monotonic()-connected_at
@@ -598,12 +643,12 @@ def _record_worker_error(database, error):
         pass
 
 
-def run_market_stream(database, alive=lambda: True, socket_factory=None):
+def run_market_stream(database, alive=lambda: True, socket_factory=None, set_active_socket=None):
     """Restart the public stream after unexpected worker errors with bounded backoff."""
     delay=2
     while alive():
         try:
-            _run_market_stream(database,alive,socket_factory)
+            _run_market_stream(database,alive,socket_factory,set_active_socket)
             return
         except Exception as error:
             _record_worker_error(database,error)
@@ -629,7 +674,21 @@ def main():
         parser.error("BTC specialist control state is unavailable")
     if not row or not row[0]:
         parser.error("BTC monitoring is not enabled by the owner")
-    run_market_stream(path)
+    stop=threading.Event()
+    active={"socket":None}
+    def set_active_socket(ws):
+        active["socket"]=ws
+    def request_stop(*_):
+        stop.set()
+        ws=active["socket"]
+        if ws is not None:
+            try:
+                ws.close()
+            except (OSError,RuntimeError):
+                pass
+    signal.signal(signal.SIGINT,request_stop)
+    signal.signal(signal.SIGTERM,request_stop)
+    run_market_stream(path,alive=lambda:not stop.is_set(),set_active_socket=set_active_socket)
 
 
 if __name__ == "__main__":
