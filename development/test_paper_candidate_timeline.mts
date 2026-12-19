@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {advancePremiumLedger,observePaperQuote} from '../premium_mover_ledger.mts';
+const dir=mkdtempSync(join(tmpdir(),'paper-alert-timeline-')), file=join(dir,'ledger');
+const t=Date.parse('2026-12-07T04:30:00Z');
+const windows={1:{change:1},3:{change:2},5:{change:4,percent:20,volume_change:3}};
+const row=(token,expiry,strike,side,bid,ask)=>({token,expiry,strike,side,bid,ask,exchange_ms:t,stale:false,qualified:true,one_positive:true,windows});
+const n=row('1','08DEC2026',25700,'CE',20,20.3),s=row('2','10DEC2026',84000,'PE',30,30.4);
+const absent={...s,token:'3',strike:83900,side:'CE'};
+const markets={nifty:{rows:[n],leaders:{CE:n}},sensex:{rows:[s,absent],leaders:{PE:s,CE:absent}}};
+try{
+ const opened=advancePremiumLedger(file,t,markets,'REPLAY').recent.filter(r=>r.timeline);
+ assert.equal(opened.length,3);assert.ok(opened.every(r=>r.timeline.first===undefined&&r.timeline.delivery===null));
+ const Tick=(m,r,ms,bid,ask)=>observePaperQuote(file,m,{...r,exchange_ms:ms,bid,ask},ms);
+ Tick('nifty',n,t,17,18); Tick('nifty',{...n,expiry:'15DEC2026'},t+1,70,71);
+ Tick('nifty',n,t+2,20.4,20.6);Tick('nifty',n,t+50,21,21.2); Tick('sensex',s,t+4,30.1,30.5);
+ advancePremiumLedger(file,t+500,{},'REPLAY');
+ Tick('nifty',n,t+299999,10,11);Tick('nifty',n,t+300001,19.8,20.2);
+ Tick('sensex',s,t+300003,31,31.4);
+ const out=advancePremiumLedger(file,t+300004,{},'REPLAY',false).recent;
+ assert.equal(out.find(r=>r.token==='1').timeline.first.ask,20.6);
+ assert.equal(out.find(r=>r.token==='1').timeline.exit.bid,19.8);
+ assert.equal(out.find(r=>r.token==='1').timeline.midpoint_reversal,true);
+ assert.equal(out.find(r=>r.token==='2').timeline.exit.bid,31);
+ assert.equal(out.find(r=>r.token==='2').timeline.midpoint_reversal,false);
+ const expired=advancePremiumLedger(file,t+316000,{},'REPLAY',false).recent;
+ assert.equal(expired.find(r=>r.token==='3').timeline.state,'missing_first_ask');
+ const archive=JSON.parse(readFileSync(file,'utf8')).move_windows[0];
+ assert.equal(archive.markets.nifty.material,1);assert.equal(archive.markets.sensex.captured,2);
+ console.log('PASS REPLAY: NIFTY and SENSEX first accepted post-lock ask, exact target bid, reversal, missing receipt and missing ask.');
+}finally{rmSync(dir,{recursive:true,force:true});}
+
+const gap={started_ms:t-10000,noticed_ms:t,recovered:{nifty:{},sensex:{}}};
+const {recoverGapHorizons}=await import('../angel_one_options_stream.mts');
+const snapshots=(at,ms1,ms3,ms5)=>({state:'receiving',premium:{rows:[{stale:false,exchange_ms:at,windows:{1:{reference_exchange_ms:ms1},3:{reference_exchange_ms:ms3},5:{reference_exchange_ms:ms5}}}]}});
+recoverGapHorizons(gap,{nifty:snapshots(t+60001,t+1,t-1,t-1),sensex:{state:'waiting'}},t+60001);
+assert.deepEqual(gap.recovered,{nifty:{1:t+60001},sensex:{}});
+recoverGapHorizons(gap,{nifty:snapshots(t+180001,t+120001,t+1,t-1),sensex:snapshots(t+180001,t+120001,t+1,t-1)},t+180001);
+assert.equal(gap.recovered.nifty[5],undefined);
+assert.equal(gap.recovered.sensex[1],t+180001);
+recoverGapHorizons(gap,{nifty:snapshots(t+300001,t+240001,t+120001,t+1),sensex:{state:'waiting'}},t+300001);
+assert.equal(gap.recovered.nifty[5],t+300001);
+assert.equal(gap.recovered.nifty[1],t+60001);
+console.log('PASS REPLAY: independent 1m/3m/5m gap recovery; no credit for pre-gap or unavailable data.');

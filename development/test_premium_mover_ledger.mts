@@ -1,0 +1,34 @@
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync,statSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {advancePremiumLedger,readPremiumLedger} from '../premium_mover_ledger.mts';
+const dir=mkdtempSync(join(tmpdir(),'paper-ledger-')),file=join(dir,'ledger');
+const start=Date.parse('2026-12-07T04:30:00Z'), row={token:'1',expiry:'08DEC2026',strike:26000,side:'CE',bid:10,ask:11,exchange_ms:start,stale:false,windows:{5:{percent:20}}};
+const entry={nifty:{leaders:{CE:row},rankings:{CE:[row,{...row,token:'2',strike:26050}]},rows:[row]}};
+try{
+ let d=advancePremiumLedger(file,start,entry,'REPLAY');assert.equal(d.counts.pending,1);assert.equal(d.counts.unscored,3);
+ assert.equal(statSync(file).mode&511,384);
+ const earlier=d.recent.find(x=>x.state==='pending');assert.equal(earlier.ranking.length,2);
+ d=advancePremiumLedger(file,start+1000,{nifty:{leaders:{CE:{...row,ask:99}},rows:[]}},'REPLAY');assert.deepEqual(d.recent.find(x=>x.id===earlier.id),earlier);
+ const due=start+300000;
+ d=advancePremiumLedger(file,due,{nifty:{rows:[{...row,exchange_ms:due,expiry:'15DEC2026',bid:99,ask:100}]}},'REPLAY');assert.equal(d.counts.pending,1);
+ d=advancePremiumLedger(file,due+1000,{nifty:{rows:[{...row,exchange_ms:due,bid:13,ask:14}]}},'REPLAY');
+ const done=d.recent.find(x=>x.id===earlier.id);assert.equal(done.state,'win');assert.equal(done.rupees,2);assert.equal(done.percent,18.18);assert.equal(done.entry_ask,11);assert.equal(done.unchanged_mid,10.5);assert.equal(done.actual_mid,13.5);assert.equal(done.unchanged_error,3);
+ const f2=join(dir,'unscored');advancePremiumLedger(f2,start,entry,'REPLAY');
+ advancePremiumLedger(f2,due,{nifty:{rows:[{...row,exchange_ms:due,stale:true}]}},'REPLAY',false);
+ assert.equal(advancePremiumLedger(f2,due+16000,{},'REPLAY',false).counts.pending,0);
+ assert.equal(readPremiumLedger(file,'REPLAY').counts.win,1);
+ const f3=join(dir,'delayed');const late={...row,exchange_ms:start-4000};
+ const placed=advancePremiumLedger(f3,start,{nifty:{leaders:{CE:late},rows:[late]}},'REPLAY');
+ const locked=placed.recent.find(r=>r.state==='pending');
+ assert.equal(locked.due_ms,due-4000);
+ assert.equal(placed.by_market.nifty.no_entry,1);assert.equal(placed.by_market.sensex.no_entry,2);
+ const marked=advancePremiumLedger(f3,due-4000,{nifty:{rows:[{...row,exchange_ms:due-4000,bid:12,ask:13}]}},'REPLAY');
+ assert.equal(marked.by_market.nifty.win,1);
+ assert.equal(marked.recent.find(r=>r.id===locked.id).exit_ms,due-4000);
+ assert.equal(readPremiumLedger(f2,'REPLAY').by_market.nifty.missed_exit,1);
+ assert.equal(readPremiumLedger(f2,'REPLAY').by_market.nifty.no_entry,1);
+ assert.throws(()=>readPremiumLedger(file,'LIVE'),/mismatched/);
+ console.log('PASS REPLAY: persisted immutable ranking, exact-contract outcome, missing and stale exits, isolated mode, ask 11 to bid 13 (+2, +18.18%)');
+}finally{rmSync(dir,{recursive:true,force:true});}
