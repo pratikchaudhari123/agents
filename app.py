@@ -5,18 +5,16 @@ from contextlib import closing, contextmanager
 import os, json, subprocess, secrets, sqlite3, threading, datetime, time, re, shutil
 from pathlib import Path
 from flask import Flask, request, jsonify, render_template
-from openai import OpenAI, APIConnectionError, InternalServerError
-from workers import Workers
+from workers import Workers, task_history
 from quality import Quality
 from angel_one_local import LOCAL_ANGEL, LocalAngelError
-from index_options import BrokerError, INDEXES, IndexOptions, session_status
+from index_options import BrokerError, INDEXES, IndexOptions, session_status, direct_session_status, angel_session_receipt
 from recall import relevant, terms
 from archive_discovery import discovered_manifest, manifest_rows, review as review_archive
 from chatgpt_archive import search_export
 from specialists import BtcSpecialist
-from research import discover_sources, web_evidence
+from research import discover_sources, web_evidence, public_news_snapshot, assess_news_context, nifty_news_context, cached_public_news, nifty_news_reactions
 from codex_missions import CodexMissions, SECRET_NAME
-API_LOCK = threading.Lock()
 
 BASE = Path(__file__).resolve().parent
 LOCAL_ONLY = os.getenv("JARVIS_LOCAL_ONLY") == "1"
@@ -42,7 +40,7 @@ SENSITIVE_TOOLS = {"write_file", "run_command", "register_capability", "remember
 LOCAL_APPROVALS = {"enable_btc_monitoring", "import_chatgpt_archive", "share_archive_context", "import_discovered_archive"}
 POLICY = (BASE / "AGENTS.md").read_text()
 PROTECTED_FILES = {BASE / name for name in (
-    "app.py", "workers.py", "brain.py", "recall.py", "research.py", "chatgpt_archive.py", "codex_missions.py", "specialists.py", "btc_evidence.py", "archive_discovery.py", "quality.py", "index_options.py", "angel_one_local.py", "angel_one_bridge.mts", "btc_minute.py", "btc_quant.py", "AGENTS.md",
+    "app.py", "workers.py", "brain.py", "recall.py", "research.py", "chatgpt_archive.py", "codex_missions.py", "specialists.py", "btc_evidence.py", "archive_discovery.py", "quality.py", "improvement_intake.py", "index_options.py", "angel_one_local.py", "angel_one_bridge.mts", "btc_minute.py", "btc_quant.py", "AGENTS.md",
 )}
 DEVELOPMENT = BASE / "development"
 DEVELOPMENT.mkdir(exist_ok=True)
@@ -538,39 +536,17 @@ def safe_execute(name,a):
         event("Failed "+name+": "+type(e).__name__)
         QUALITY.finding("tool:"+name, "Tool execution failed", type(e).__name__+"; "+task)
         return "ERROR: "+str(e)
-def model_request(*, instructions, payload, tools=None, web=False, text_format=None):
-    if LOCAL_ONLY:
-        raise RuntimeError("Model access is disabled in local-only mode")
-    kwargs = {"tools": tools, "parallel_tool_calls": False} if tools else {}
-    if web:
-        if MODEL not in {"gpt-4.1-mini", "gpt-4o-mini"}:
-            raise RuntimeError("Native search requires a verified fixed-price search model")
-        kwargs = {
-            "tools": [{"type": "web_search"}],
-            "tool_choice": {"type": "web_search"},
-            "max_tool_calls": 1,
-            "include": ["web_search_call.action.sources"],
-        }
-    if text_format:
-        kwargs["text"] = {"format": text_format}
-    client = OpenAI(max_retries=0, timeout=45)
-    attempts = 1 if web or text_format else 2
-    for attempt in range(attempts):
-        with API_LOCK:
-            budget_check([instructions, payload, tools], web=web)
-            try:
-                response = client.responses.create(
-                    model=MODEL, instructions=instructions, input=payload,
-                    max_output_tokens=1500, store=False, **kwargs,
-                )
-            except (APIConnectionError, InternalServerError) as error:
-                if attempt + 1 == attempts:
-                    raise
-                event("Transient API failure; retrying once: " + type(error).__name__)
-            else:
-                record_usage(response, web=web)
-                return response
-        time.sleep(1)
+PAID_INFERENCE_BLOCKED = (
+    "Separately billed AI inference is disabled. Use Project AI in AI Chat "
+    "for the existing ChatGPT-plan route, or continue with local evidence."
+)
+
+class PaidInferenceDisabled(RuntimeError):
+    """The legacy API-key inference path is permanently closed."""
+
+def model_request(*, instructions, payload, tools=None, web=False, text_format=None, tool_choice=None):
+    # Legacy workers call this function. Never consult an API key or fall back.
+    raise PaidInferenceDisabled(PAID_INFERENCE_BLOCKED)
 
 def analyze(role, mission, evidence):
     payload = [{"role": "user", "content": json.dumps({
@@ -652,12 +628,10 @@ def worker_invoke(role, mission, kind):
         raise RuntimeError("No indexed scholarly sources found")
     for source in sources:
         register("research source", source["url"], source["title"], "Crossref record retrieved")
-    draft = research_analysis("Domain evidence analyst", mission, sources)
-    audit = research_analysis("Independent evidence auditor", mission, {
-        "draft_under_review": draft, "crossref_records": sources,
-        "audit_requirements": "Check claims against abstract evidence, distinguish title-only leads, flag contradictions and missing full text, and give a corrected conclusion.",
-    })
-    return json.dumps({"sources": [s["url"] for s in sources], "analysis": draft, "audit": audit}, ensure_ascii=False)
+    return json.dumps({"sources": [s["url"] for s in sources],
+                       "state": "source_records_collected",
+                       "limitation": "Crossref metadata only. Model analysis and independent audit were not run."},
+                      ensure_ascii=False)
 
 WORKERS=Workers(STATE / "workers.db",worker_invoke)
 TOOLS.extend([
@@ -702,7 +676,8 @@ def advance():
     context = None
     tool_attempts = {}
     for _ in range(12):
-        payload=[item for item in history() if not item.get("local_only")]
+        payload = [item for item in history()
+                   if not item.get("local_only") and item.get("scope") not in {"btc_research", "index_research"}]
         # Preserve complete tool-call groups when trimming older conversation turns.
         starts=[i for i,x in enumerate(payload) if x.get("role")=="user"]
         offset = starts[-4] if len(starts)>4 else 0
@@ -727,7 +702,7 @@ def advance():
             save(data)
             if item.type=="function_call": calls.append(item)
         if not calls:
-            register("agent","Master","OpenAI "+MODEL,"idle")
+            register("agent","Master","Local tools and ChatGPT-plan Project AI","idle")
             if response.status != "completed" or not response.output_text:
                 QUALITY.finding("model-incomplete", "Model response ended before delivering an answer", response.status or "No response status")
                 return {"text": "The model stopped before finishing this response. Your request remains in chat history."}
@@ -755,7 +730,7 @@ def advance():
         if approval := pending():
             register("agent","Master","OpenAI "+MODEL,"awaiting approval")
             return approval
-    register("agent","Master","OpenAI "+MODEL,"idle")
+    register("agent","Master","Local tools and ChatGPT-plan Project AI","idle")
     QUALITY.finding("turn-limit", "Tool loop reached its bounded limit", "12 model steps; inspect execution events")
     return {"text":"I reached the execution limit before verifying completion. Your request and partial progress remain available."}
 @app.before_request
@@ -927,28 +902,24 @@ def btc_monitoring():
 def chat():
     with LOCK:
         message=str(request.json["message"])[:24000]
-        if request.json.get("scope") == "btc_research":
+        if request.json.get("scope") == "index_research":
             if LOCAL_ONLY:
-                return jsonify(error="BTC model reasoning is disabled in local-only mode"), 409
-            from btc_conversation import answer as answer_btc
-            context = [message_text(item)[:600] for item in history(80)
-                       if item.get("scope")=="btc_research"][-6:]
+                return jsonify(error="Index model reasoning is disabled in local-only mode"), 409
+            code = request.json.get("index", "nifty")
+            if code not in ("nifty", "sensex"):
+                return jsonify(error="Choose NIFTY or SENSEX."), 400
+            from index_intelligence import explain, inspect
             try:
-                text, research_run = answer_btc(model_request, message[:1200], context)
-                job = None
-                if research_run:
-                    with closing(WORKERS.db()) as conn:
-                        previous = conn.execute("""SELECT id FROM jobs WHERE kind='btc_feedback'
-                            AND mission=? AND status IN ('queued','running','completed') LIMIT 1""",
-                            (research_run,)).fetchone()
-                    job = previous[0] if previous else WORKERS.submit(
-                        "BTC Forecast Auditor", research_run, "btc_feedback")
-                    text += "\n\nDelegated to BTC Forecast Auditor. Job " + job + ". See BTC Research."
+                text = explain(model_request, code, message, inspect(INDEX_OPTIONS.snapshot(code)))
+            except PaidInferenceDisabled:
+                return jsonify(error=PAID_INFERENCE_BLOCKED), 503
             except Exception as error:
-                return jsonify(error="BTC model reasoning unavailable: " + type(error).__name__), 503
-            save({"role":"user","content":message[:1200],"scope":"btc_research"})
-            save({"role":"assistant","content":text,"scope":"btc_research"})
-            return jsonify(text=text,scope="btc_research")
+                return jsonify(error="Index reasoning unavailable: " + type(error).__name__), 503
+            save({"role":"user","content":message[:1200],"scope":"index_research"})
+            save({"role":"assistant","content":text,"scope":"index_research"})
+            return jsonify(text=text,scope="index_research")
+        if request.json.get("scope") == "btc_research":
+            return jsonify(error=PAID_INFERENCE_BLOCKED), 503
         if re.fullmatch(r"\s*(?:please\s+)?(?:list|show|check)\s+(?:(?:my|the)\s+)?downloads(?:\s+folder)?\s*[.!?]?\s*", message, re.I):
             save({"role": "user", "content": message})
             try:
@@ -976,7 +947,7 @@ def chat():
                 save({"role":"assistant","content":result})
                 return jsonify(text=result)
             finally:
-                register("agent","Master","OpenAI "+MODEL,"idle")
+                register("agent","Master","Local tools and ChatGPT-plan Project AI","idle")
         if re.fullmatch(r"\s*(?:tell me more|show me more|more details|show more|anything else|what else)[?.!]?\s*", message, re.I):
             last = next((item for item in reversed(history(12)) if item.get("role") in {"user", "assistant"}), {})
             if last.get("role") == "assistant" and (topic := last.get("lookup_topic")):
@@ -990,12 +961,7 @@ def chat():
                 save_local_lookup(message, answer, topic)
                 return jsonify(text=answer)
         if approval := pending(): return jsonify(approval),409
-        save({"role":"user","content":message})
-        try: return jsonify(advance())
-        except Exception as e:
-            register("agent","Master","OpenAI "+MODEL,"error")
-            event(type(e).__name__)
-            return jsonify(error=str(e) if isinstance(e,RuntimeError) else type(e).__name__ + ": API or execution failed"),500
+        return jsonify(error=PAID_INFERENCE_BLOCKED), 503
 @app.post("/approve")
 def approve():
     with LOCK:
@@ -1022,11 +988,11 @@ def approve():
         if approval := pending():
             return jsonify(approval)
         if name == "delegate_codex":
-            register("agent", "Master", "OpenAI " + MODEL, "idle")
+            register("agent", "Master", "Local tools and ChatGPT-plan Project AI", "idle")
             save({"role": "assistant", "content": result})
             return jsonify(text=result)
-        try: return jsonify(advance())
-        except Exception as e: return jsonify(error=type(e).__name__ + ": API or execution failed"),500
+        # Existing legacy approvals still return their real local result.
+        return (jsonify(error=result), 422) if outcome == "failed" else jsonify(text=result)
 @app.get("/codex/<ident>/patch")
 def codex_patch(ident):
     if request.headers.get("X-Jarvis-Token") != TOKEN:
@@ -1110,11 +1076,80 @@ def dashboard_btc_history():
     return jsonify(history=historical_evidence(include_series=True))
 
 
+@app.get("/dashboard/market-reminders/<market>")
+def dashboard_market_reminders(market):
+    if not secrets.compare_digest(request.headers.get("X-Jarvis-Token", ""), TOKEN):
+        return jsonify(error="Unauthorized"), 403
+    if market not in ("nifty", "sensex", "btc"):
+        return jsonify(error="Unsupported market"), 404
+    try:
+        with (STATE / "market-reminders.json").open() as source:
+            raw = source.read(512_001)
+        if len(raw) > 512_000:
+            raise ValueError("Market snapshot exceeds size limit")
+        snapshot = json.loads(raw)
+        rows = [item for item in snapshot["tasks"] if market in item["markets"]]
+    except FileNotFoundError:
+        snapshot, rows = {}, []
+    except (OSError, ValueError, TypeError, KeyError):
+        return jsonify(error="Saved market reminders are temporarily unavailable."), 503
+    response = jsonify(tasks=rows, checked_at=snapshot.get("checked_at"))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.get("/dashboard/angel-one")
 def dashboard_angel_one():
     if request.headers.get("X-Jarvis-Token") != TOKEN:
         return jsonify(error="Unauthorized"), 403
-    return jsonify(session_status(request.cookies.get("krishna_owner_session")))
+    if LOCAL_ONLY:
+        return jsonify(state="unavailable", detail="Angel One sign-in is not available in this workspace.")
+    return jsonify(direct_session_status())
+
+
+@app.route("/dashboard/angel-one/live-options/<market>", methods=["GET","POST"])
+def dashboard_angel_live_options(market):
+    if not secrets.compare_digest(request.headers.get("X-Jarvis-Token", ""), TOKEN):
+        return jsonify(error="Unauthorized"), 403
+    if market not in INDEXES:
+        return jsonify(error="Unsupported market"), 404
+    if LOCAL_ONLY:
+        return jsonify(state="unavailable", reason="Broker streaming is disabled in this workspace.")
+    if request.method == "POST":
+        if request.headers.get("Origin") not in (None, "http://127.0.0.1:8765", "http://localhost:8765"):
+            return jsonify(error="Start a stream from the local Jarvis dashboard."), 403
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or body.get("action") not in ("start", "stop"):
+            return jsonify(error="Choose start or stop."), 400
+        if not LOCAL_ANGEL.connected:
+            return jsonify(state="unavailable", reason="Reconnect Angel One in Jarvis first.")
+        try:
+            return jsonify(LOCAL_ANGEL.call("stream_" + body["action"], market=market))
+        except LocalAngelError as error:
+            return jsonify(state="unavailable", reason=str(error))
+    response = jsonify(read_angel_live_snapshot(market))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def read_angel_live_snapshot(market=None):
+    """Read the existing local quote snapshot; never initiate broker actions."""
+    if LOCAL_ONLY:
+        return {"state": "unavailable", "reason": "Broker streaming is disabled in this workspace."}
+    state = {"state": "idle", "reason": "Start the live stream to watch the nearest CE/PE pairs."}
+    process = LOCAL_ANGEL.process
+    if not LOCAL_ANGEL.connected or not process or process.poll() is not None:
+        state = {"state": "unavailable", "reason": "Angel One sign-in required."}
+    else:
+        try:
+            with (STATE / "angel_live_options.json").open() as f:
+                local = json.loads(f.read(1_048_576))
+            if local.get("updated_ms", 0) >= LOCAL_ANGEL.started_ms:
+                if isinstance(local.get("markets"), dict) and (market is None or market in local["markets"]):
+                    state = local
+        except (OSError, ValueError, TypeError):
+            pass
+    return {**state, "protocol": "dual-v1", "broker_check": angel_session_receipt()}
 
 
 @app.post("/dashboard/angel-one/connect")
@@ -1161,6 +1196,64 @@ def dashboard_index_snapshot(code):
     return jsonify(result)
 
 
+@app.get("/dashboard/btc-forward-review")
+def dashboard_btc_forward_review():
+    if not secrets.compare_digest(request.headers.get("X-Jarvis-Token", ""), TOKEN):
+        return jsonify(error="Unauthorized"),403
+    from btc_learning import forward_audit
+    from btc_learning_progress import learning_progress
+    try:
+        path=(STATE / "specialists.db").resolve(strict=True)
+        if path != STATE.resolve() / "specialists.db":
+            return jsonify(error="Forward review source unavailable"),503
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=3)) as conn, conn:
+            conn.execute("BEGIN")
+            last=conn.execute("SELECT id FROM btc_learning_runs ORDER BY at DESC LIMIT 1").fetchone()
+            rows=forward_audit(conn,last[0]) if last else []
+            progress=learning_progress(conn,time.time())
+        response=jsonify(run=last[0] if last else None,forward_audit=rows,learning_progress=progress,checked_at=time.time())
+        response.headers["Cache-Control"]="no-store"
+        return response
+    except (OSError,sqlite3.Error,ValueError):
+        return jsonify(error="Verified forward comparison temporarily unavailable"),503
+
+
+
+@app.get("/dashboard/btc-forecast-ledger")
+def dashboard_btc_forecast_ledger():
+    if not secrets.compare_digest(request.headers.get("X-Jarvis-Token", ""), TOKEN):
+        return jsonify(error="Unauthorized"),403
+    from btc_forecast_ledger import parse,read_page
+    try:
+        query=parse(request.args)
+    except ValueError as e:
+        return jsonify(error=str(e)),400
+    try:
+        source=(STATE/"specialists.db").resolve(strict=True)
+        if source!=STATE.resolve()/"specialists.db":
+            return jsonify(error="Forecast journal unavailable"),503
+        with closing(sqlite3.connect(source.as_uri()+"?mode=ro",uri=True,timeout=2)) as conn, conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            data=read_page(conn,time.time(),*query)
+        response=jsonify(data)
+        response.headers["Cache-Control"]="no-store"
+        return response
+    except (OSError,sqlite3.Error,ValueError):
+        return jsonify(error="Forecast journal temporarily unavailable"),503
+
+
+@app.get("/specialists/options/<code>/intelligence")
+def dashboard_index_intelligence(code):
+    if request.headers.get("X-Jarvis-Token") != TOKEN:
+        return jsonify(error="Unauthorized"), 403
+    if code not in ("nifty", "sensex"):
+        return jsonify(error="Unsupported index"), 404
+    from index_intelligence import inspect
+    return jsonify(**inspect(INDEX_OPTIONS.snapshot(code)), brief=INDEX_OPTIONS.latest_brief(code),
+                   evaluation=INDEX_OPTIONS.evaluation(code))
+
+
 @app.post("/dashboard/inventory")
 def dashboard_inventory():
     if LOCAL_ONLY:
@@ -1203,10 +1296,10 @@ def evaluate_intelligence(trigger):
     checks = []
 
     def check(name, passed, evidence):
-        checks.append({"name": name, "state": "pass" if passed else "fail", "evidence": evidence})
-        if not passed:
+        checks.append({"name": name, "state": "observed" if passed is None else "pass" if passed else "fail", "evidence": evidence})
+        if passed is False:
             QUALITY.finding("evaluation:"+name, "Local evaluation did not meet its expectation", evidence)
-        else:
+        elif passed is True:
             QUALITY.verified("evaluation:"+name, evidence)
 
     check("Conversation routing", archive_topic("hello") is None, "A greeting stays on the conversational route.")
@@ -1233,17 +1326,86 @@ def evaluate_intelligence(trigger):
         else:
             check("Personal memory availability", curated > 0 and archived > 0,
                   f"Read-only PostgreSQL check found {curated} curated records and {archived} historical conversations.")
+    from improvement_intake import collect, enqueue_confirmed, prior_scheduled_checks, SCHEDULED
+    with db() as conn:
+        Quality.initialize(conn)
+        prior = prior_scheduled_checks(conn)
+    verified_failures = collect(check)
     checks.append({"name":"Recorded execution failures","state":"observed","evidence":f"{failed} retained failed tool records."})
     for name in ("Mixed-language understanding", "Complex objective completion", "Research accuracy", "Historical answer synthesis"):
         checks.append({"name":name,"state":"unmeasured","evidence":"Requires independently scored conversation or mission evidence."})
-    return QUALITY.record(trigger, checks)
+    recorded = QUALITY.record(trigger, checks)
+    enqueue_confirmed(verified_failures, prior, CODEX,
+                      enabled=not LOCAL_ONLY and trigger == SCHEDULED,
+                      paused=lambda: (STATE / "intelligence.pause").exists())
+    return recorded
 
 
 @app.get("/dashboard/quality")
 def dashboard_quality():
     if request.headers.get("X-Jarvis-Token") != TOKEN:
         return jsonify(error="Unauthorized"), 403
-    return jsonify(QUALITY.snapshot())
+    from sandbox_theme_trial import read_state
+    try:
+        with db() as conn:
+            trial = read_state(conn)
+    except (sqlite3.Error, ValueError):
+        trial = None
+    visible = {key: trial[key] for key in (
+        "status", "result", "job_id", "detected_at", "submitted_at", "verified_at", "ipc_event"
+    ) if key in trial} if trial else None
+    return jsonify(**QUALITY.snapshot(), supervision_paused=(STATE/"intelligence.pause").exists(),
+                   local_intents=QUALITY.local_health_intents(), sandbox_trial=visible,
+                   improvements=[] if LOCAL_ONLY else CODEX.observed_improvements())
+
+
+@app.route("/dashboard/quality/ipc", methods=["GET","POST"])
+def dashboard_quality_ipc():
+    if not secrets.compare_digest(request.headers.get("X-Jarvis-Token", ""), TOKEN):
+        return jsonify(error="Unauthorized"), 403
+    if request.host not in ("127.0.0.1:8765","localhost:8765") or request.headers.get("Origin") not in (
+        None,"http://127.0.0.1:8765","http://localhost:8765"
+    ):
+        return jsonify(error="Local dashboard only"), 403
+    if request.method == "GET":
+        return jsonify(events=QUALITY.ipc_pending(), intents=QUALITY.local_health_intents())
+    if not request.is_json or not request.content_length or request.content_length>400:
+        return jsonify(error="Invalid event receipt"),400
+    body=request.get_json(silent=True)
+    if not isinstance(body,dict) or set(body)!={"id"}:
+        return jsonify(error="Expected a quality event ID"),400
+    try:
+        receipt=QUALITY.ipc_acknowledge(body["id"])
+    except ValueError as error:
+        return jsonify(error=str(error)),400
+    return jsonify(receipt=receipt),200 if receipt else 404
+
+
+@app.post("/dashboard/quality/supervision")
+def dashboard_quality_supervision():
+    if not secrets.compare_digest(request.headers.get("X-Jarvis-Token",""),TOKEN):
+        return jsonify(error="Unauthorized"),403
+    if request.host not in ("127.0.0.1:8765","localhost:8765") or request.headers.get("Origin") not in (
+        None,"http://127.0.0.1:8765","http://localhost:8765"):
+        return jsonify(error="Local dashboard only"),403
+    if not request.is_json or not request.content_length or request.content_length > 120:
+        return jsonify(error="Expected a local pause control"),400
+    data=request.get_json(silent=True)
+    if not isinstance(data,dict) or set(data)!={"pause"} or type(data["pause"]) is not bool:
+        return jsonify(error="Expected a boolean pause value"),400
+    flag=STATE/"intelligence.pause"
+    if flag.is_symlink():
+        return jsonify(error="Unsafe pause marker"),409
+    if data["pause"]:
+        try:
+            fd=os.open(flag,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            os.close(fd)
+        except FileExistsError:
+            pass
+    else:
+        flag.unlink(missing_ok=True)
+    return jsonify(text="Local diagnostic rechecks paused; base health checks remain active." if data["pause"]
+                        else "Local diagnostic rechecks enabled; no automatic model or deployment.")
 
 
 @app.post("/dashboard/quality/evaluate")
@@ -1260,6 +1422,8 @@ def dashboard_quality_propose():
         finding = next((item for item in snapshot["findings"] if item["code"] == code), None)
         if not finding:
             return jsonify(error="Select a recorded quality finding."), 404
+        if finding["state"]!="open":
+            return jsonify(error="This finding is not open; run a fresh local check."),409
         if approval := pending():
             return jsonify(error="Resolve the existing approval first."), 409
         mission = (
@@ -1270,6 +1434,37 @@ def dashboard_quality_propose():
         )
         event("Proposed quality investigation: " + finding["code"])
         return jsonify(local_approval("delegate_codex", {"mission": mission, "previous_mission": ""}))
+
+
+@app.route("/dashboard/public-news", methods=["GET","POST"])
+def dashboard_public_news():
+    if not secrets.compare_digest(request.headers.get("X-Jarvis-Token", ""), TOKEN):
+        return jsonify(error="Unauthorized"), 403
+    if request.method == "GET":
+        if request.args.get("view") == "nifty":
+            context = nifty_news_context(cached_public_news())
+            return jsonify(**context, reactions=nifty_news_reactions(context, STATE / "chat.db"))
+        return jsonify(public_news_snapshot())
+    if request.host not in ("127.0.0.1:8765","localhost:8765") or request.headers.get("Origin") not in (None,"http://127.0.0.1:8765","http://localhost:8765"):
+        return jsonify(error="Local dashboard only"),403
+    if not request.is_json or request.content_length is None or request.content_length > 64 or request.get_json(silent=True) != {}:
+        return jsonify(error="Refresh expects an empty JSON object"),400
+    public = public_news_snapshot()  # Only the server can set evidence and timestamps.
+    assessments = []
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for topic in ("fomc", "monetary policy"):
+            key = "verified_news_assessment:" + topic
+            row = conn.execute("SELECT value FROM preferences WHERE key=?",(key,)).fetchone()
+            prior = json.loads(row[0]) if row else None
+            current = assess_news_context(topic,public,prior)
+            if current["status"] != "unavailable":
+                conn.execute("INSERT INTO preferences(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                             (key,json.dumps(current,ensure_ascii=False)))
+            if current["status"] == "updated":
+                conn.execute("INSERT INTO events(at,detail) VALUES (?,?)",(now(),"Verified official news changed "+topic+" research context"))
+            assessments.append(current)
+    return jsonify(**public, assessments=assessments)
 
 
 @app.get("/status")
@@ -1285,17 +1480,126 @@ def status():
             "select substr(at,1,10), sum(input),sum(output),sum(cached),sum(cost) from usage "
             "group by substr(at,1,10) order by 1 desc limit 14"
         ).fetchall()
-    return jsonify(model=MODEL, usage_daily=list(reversed(daily)), pending=pending(),approvals=approvals,btc_contextual_chat=not LOCAL_ONLY,btc=BTC.status(),index_options=INDEX_OPTIONS.status(),archive_available=ARCHIVE.is_file(),archive_sharing=archive_sharing(),codex=CODEX.list(),workers=WORKERS.list(),retryable_workers=WORKERS.retryable(),registry=entries,events=events,usage=usage,tracked_tool_fees=tool_fees,cost=totals(),budget=effective_budget(),budget_ceiling=budget_ceiling())
+    from market_readiness import readiness
+    summary=readiness(read_angel_live_snapshot(),int(time.time()*1000))
+    return jsonify(model=MODEL, market_readiness=summary, usage_daily=list(reversed(daily)), pending=pending(),approvals=approvals,btc_contextual_chat=False,paid_inference="disabled",task_history=task_history(WORKERS.path, STATE / 'codex.db', Path.home() / '.local/share/krishna-jarvis-coder/jobs.sqlite'),btc=BTC.status(),index_options=INDEX_OPTIONS.status(),archive_available=ARCHIVE.is_file(),archive_sharing=archive_sharing(),codex=CODEX.list(),workers=WORKERS.list(),retryable_workers=WORKERS.retryable(),registry=entries,events=events,usage=usage,tracked_tool_fees=tool_fees,cost=totals(),budget=effective_budget(),budget_ceiling=budget_ceiling())
+
+# JARVIS_NATIVE_PLAN_CHAT_V1
+@app.post("/dashboard/plan-project")
+def native_plan_project():
+    # Reuse dashboard authentication; never expose the ChatGPT credential.
+    if not secrets.compare_digest(request.headers.get("X-Jarvis-Token", ""), TOKEN):
+        return jsonify(error="Unauthorized"), 403
+    if request.host not in ("127.0.0.1:8765", "localhost:8765"):
+        return jsonify(error="Local dashboard only"), 403
+    if request.headers.get("Origin") not in (None, "http://127.0.0.1:8765", "http://localhost:8765"):
+        return jsonify(error="Invalid origin"), 403
+    if not request.is_json or not request.content_length or request.content_length > 24000:
+        return jsonify(error="Invalid request"), 400
+    payload = request.get_json(silent=True)
+    if isinstance(payload, dict) and payload.get("action") == "developer_approval":
+        task = payload.get("task")
+        if set(payload) != {"action", "task"} or not isinstance(task, str) or not 1 <= len(task.strip()) <= 2500:
+            return jsonify(error="Enter a development task of 1–2500 characters."), 400
+        if LOCAL_ONLY or (BASE / ".jarvis/intelligence.pause").exists():
+            return jsonify(error="Development execution is paused or disabled. No approval was created."), 409
+        with LOCK:
+            if pending():
+                return jsonify(error="Resolve the existing approval before creating a development mission."), 409
+            return jsonify(local_approval("delegate_codex", {"mission": task.strip(), "previous_mission": ""}))
+    if isinstance(payload, dict) and payload.get("action") == "agent_context":
+        from local_chat_tools import agent_context
+        kind = payload.get("kind")
+        if set(payload) != {"action", "kind"} or not isinstance(kind,str) or kind not in ("owner","agents","docker"):
+            return jsonify(error="Unsupported local evidence scope"), 400
+        try:
+            agents = []
+            if kind == "agents":
+                with closing(sqlite3.connect((STATE / "chat.db").as_uri() + "?mode=ro",uri=True,timeout=3)) as c:
+                    agents = c.execute("SELECT name,status FROM registry WHERE kind=? ORDER BY name",("agent",)).fetchall()
+            answer = agent_context(kind,root=BASE,registered_agents=agents)
+        except (OSError,sqlite3.Error,ValueError,TypeError):
+            return jsonify(error="Local evidence is unavailable; nothing was sent to ChatGPT"),503
+        return jsonify(answer=answer, model_requests=0)
+    if isinstance(payload, dict) and payload.get("action") == "local_read":
+        from local_chat_tools import select_reads, market_lines
+        text = payload.get("task")
+        if set(payload) != {"action", "task"} or not isinstance(text,str) or not 1<=len(text.strip())<=2500:
+            return jsonify(error="Invalid local read request"),400
+        choices = select_reads(text)
+        if not choices:
+            return jsonify(handled=False, model_requests=0)
+        if choices == ("audit",):
+            # Reuse the existing read-only inventory. The original text is not executed.
+            payload = {"action": "audit"}
+        else:
+            try:
+                lines=market_lines(choices,root=BASE,index_status=INDEX_OPTIONS.status,index_evaluation=INDEX_OPTIONS.evaluation)
+            except (OSError,sqlite3.Error,ValueError,TypeError,AttributeError):
+                return jsonify(handled=True, evidence_state="unavailable",model_requests=0,
+                               answer="Existing local market evidence is temporarily unavailable. No model request was sent.")
+            return jsonify(handled=True, evidence_state="checked", tools=choices, model_requests=0, answer="\n".join(lines))
+    if isinstance(payload, dict) and payload.get("action") == "remember_correction":
+        if BRAIN is None:
+            return jsonify(error="Personal Brain unavailable in local preview"), 503
+        if set(payload) - {"action", "topic", "correction", "allow_context"}:
+            return jsonify(error="Invalid correction fields"), 400
+        try:
+            revision = BRAIN.remember_correction("agents", payload.get("topic"), payload.get("correction"),
+                                                  payload.get("allow_context", False))
+        except ValueError as e:
+            return jsonify(error=str(e)), 400
+        except (OSError, KeyError, psycopg.Error):
+            return jsonify(error="Personal Brain unavailable; correction was not confirmed"), 503
+        return jsonify(revision=revision)
+    if isinstance(payload, dict) and payload.get("action") == "recall_corrections":
+        if BRAIN is None:
+            return jsonify(error="Personal Brain unavailable in local preview"), 503
+        q = payload.get("topic")
+        if set(payload) != {"action", "topic"} or not isinstance(q, str) or not 1 <= len(q.strip()) <= 300:
+            return jsonify(error="Enter a correction topic"), 400
+        try:
+            return jsonify(corrections=BRAIN.corrections_for("agents", q))
+        except (OSError, KeyError, psycopg.Error):
+            return jsonify(error="Personal Brain unavailable"), 503
+    root = Path(__file__).resolve().parent
+    runner = root / ".jarvis" / "chatgpt-env" / "bin" / "python"
+    helper = root / ".jarvis" / "native_plan_bridge.py"
+    if not runner.is_file() or not helper.is_file():
+        return jsonify(error="Native ChatGPT connector installation incomplete"), 503
+    try:
+        if not isinstance(payload, dict):
+            return jsonify(error="Invalid request"), 400
+        env = {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "TMPDIR", "LANG", "LC_ALL")}
+        child = subprocess.run([str(runner), "-B", str(helper)], cwd=root, env=env,
+                               input=json.dumps(payload), text=True, capture_output=True, timeout=240)
+        if child.returncode:
+            return jsonify(error="Local plan connector failed; no paid fallback"), 503
+        result = json.loads(child.stdout)
+        if not isinstance(result, dict):
+            return jsonify(error="Local plan connector returned an invalid receipt; no paid fallback"), 503
+        return jsonify(result), (400 if result.get("error") else 200)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return jsonify(error="Local plan connector unavailable or timed out; no paid fallback"), 503
+
+
 if __name__=="__main__":
-    if not LOCAL_ONLY and not os.getenv("OPENAI_API_KEY"): raise SystemExit("Set OPENAI_API_KEY in .env first")
-    register("agent","Master","OpenAI "+MODEL,"idle")
-    with db() as c:
-        c.execute("insert or ignore into registry values (?,?,?,?,?)",("connection","OpenAI",MODEL,"configured / unverified",now()))
+    register("agent","Master","Local tools and ChatGPT-plan Project AI","idle")
+    register("connection","OpenAI","Separately billed API inference disabled","disabled")
+    register_capability_state("OpenAI Responses", "disabled", "API-key inference prohibited",
+                              "No paid fallback", "Use existing ChatGPT-plan Project AI", "Policy active")
+    register_capability_state("OpenAI web search", "disabled", "API-key hosted search prohibited",
+                              "No paid fallback", "Use verified public-source collection", "Policy active")
     for tool in TOOLS: register("tool",tool["name"],tool["description"],"available")
     if not LOCAL_ONLY:
         register_native_review()
+    register_capability_state("ChatGPT AI Agent tool selection", "available",
+                              "Owner dashboard; fixed local reads; explicit review before sharing aggregate evidence or preparing development",
+                              "Existing ChatGPT-plan connection only; no paid fallback",
+                              "Model suggestions are not permissions; Sandbox execution and live deployment keep separate owner gates",
+                              "Local regression scenarios; actual model-selected tools and deployed behavior require live receipts")
     register_capability_state("Local worker orchestration", "available", "Bounded text and public research jobs",
-                              "Model usage per job", "Interrupted jobs require review", "Existing SQLite-backed worker queue")
+                              "No paid model calls", "Legacy model-only jobs pause safely", "Existing SQLite-backed worker queue")
     register_capability_state("Dashboard administration", "available", "Local owner token",
                               "No model calls", "Budget settings stay within server limits",
                               "Dashboard history, inventory, brain counts, candle data and budget controls")
@@ -1306,6 +1610,12 @@ if __name__=="__main__":
     register_capability_state("Intelligence quality review", "available", "Local checks and owner-reviewed Codex proposals",
                               "No model calls in routine evaluation", "Grounded checks; semantic assessments shown as unmeasured",
                               "SQLite evaluation runs and categorized execution findings")
+    if not LOCAL_ONLY:
+        register_capability_state("Verified improvement intake", "available",
+                                  "Built-in local diagnostics and isolated Codex candidates",
+                                  "No model calls for diagnosis; Codex usage recorded per mission",
+                                  "One active mission; candidate review and owner approval for application",
+                                  "Verified observations and execution state in Administration")
     recover_calls()
     if not LOCAL_ONLY:
         def quality_loop():
@@ -1318,6 +1628,7 @@ if __name__=="__main__":
 
         threading.Thread(target=quality_loop, daemon=True, name="jarvis-quality").start()
         INDEX_OPTIONS.install()
+        INDEX_OPTIONS.reason = None  # Never schedule model requests on quote changes.
         INDEX_OPTIONS.start()
         register_capability_state("Index option-chain specialists", "awaiting session",
                                   "Existing authenticated Angel One bridge; schedule approval",
@@ -1327,10 +1638,6 @@ if __name__=="__main__":
         WORKERS.start()
         CODEX.start()
         if BTC.market_enabled:
-            BTC.start()
-            from btc_ai import run_monitor as run_btc_ai
-            import sys
-            from specialists import public_market
-            threading.Thread(target=run_btc_ai, args=(BTC.database, public_market, sys.modules[__name__]),
-                             daemon=True, name="btc-ai-monitor").start()
+            BTC.start(start_market_workers=False)
     app.run(host="127.0.0.1",port=8765,debug=False)
+

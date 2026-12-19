@@ -6,10 +6,66 @@ from pathlib import Path
 
 import btc_ai_tools
 import btc_learning
+import btc_autonomy
 from btc_storage import restore_verify, verify_backup
 
 
 class BtcLearningSchemaMigrationTests(unittest.TestCase):
+    def _startup_db(self, database):
+        with closing(sqlite3.connect(database)) as conn:
+            btc_learning.journal(conn)
+            btc_autonomy.initialize(conn, now=100)
+            conn.execute("UPDATE btc_autonomy_config SET value='2' WHERE key='controller_version'")
+            conn.execute("INSERT INTO btc_learning_runs VALUES('training-run',100,0,0,'training','','{}')")
+            task = btc_autonomy.enqueue(conn, kind="training", title="pending recovery",
+                hypothesis="Recover an interrupted candidate", experiment=None,
+                evidence_ids=[], params={}, now=100)
+            conn.execute("UPDATE btc_improvement_queue SET state='running' WHERE id=?", (task["queue_id"],))
+            conn.commit()
+        return task["queue_id"]
+
+    def test_learner_startup_retries_sqlite_busy_and_recovers_durable_work(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "specialists.db"
+            task_id = self._startup_db(database)
+            blocker = sqlite3.connect(database, timeout=.01)
+            blocker.execute("BEGIN IMMEDIATE")
+            conn = sqlite3.connect(database, timeout=.01)
+            sleeps = []
+
+            def clear_lock(delay):
+                sleeps.append(delay)
+                blocker.rollback()
+
+            try:
+                result = btc_learning.initialize_runtime_state(conn, attempts=3, sleep=clear_lock)
+                self.assertEqual(result, {"attempts": 2})
+                self.assertEqual(len(sleeps), 1)
+                self.assertEqual(conn.execute("SELECT value FROM btc_autonomy_config WHERE key='controller_version'").fetchone()[0], "3")
+                self.assertEqual(conn.execute("SELECT state FROM btc_improvement_queue WHERE id=?", (task_id,)).fetchone()[0], "queued")
+                self.assertEqual(conn.execute("SELECT state FROM btc_learning_runs WHERE id='training-run'").fetchone()[0], "interrupted")
+            finally:
+                conn.close()
+                blocker.close()
+
+    def test_learner_startup_busy_retry_is_bounded(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = Path(folder) / "specialists.db"
+            self._startup_db(database)
+            blocker = sqlite3.connect(database, timeout=.01)
+            blocker.execute("BEGIN IMMEDIATE")
+            conn = sqlite3.connect(database, timeout=.01)
+            sleeps = []
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    btc_learning.initialize_runtime_state(conn, attempts=3, sleep=sleeps.append)
+                self.assertEqual(len(sleeps), 2)
+                self.assertFalse(conn.in_transaction)
+            finally:
+                blocker.rollback()
+                conn.close()
+                blocker.close()
+
     def test_legacy_predictions_are_preserved_without_inventing_missing_fields(self):
         conn = sqlite3.connect(":memory:")
         try:
@@ -27,10 +83,12 @@ class BtcLearningSchemaMigrationTests(unittest.TestCase):
             self.assertEqual(row[:6], ("old-run", 1000, 5, .72, 1, 8.0))
             self.assertEqual(row[6:], (None, None, None, None))
             self.assertEqual(conn.execute("SELECT version FROM btc_learning_schema_migrations ORDER BY version").fetchall(),
-                             [(1,), (2,), (3,), (4,)])
+                             [(1,), (2,), (3,), (4,), (5,)])
             self.assertIsNotNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='btc_learning_memory_idx'").fetchone())
             self.assertIsNotNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='btc_agent_decision_events'").fetchone())
             self.assertIsNotNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='btc_direction_reviews'").fetchone())
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='btc_learning_champion_pointer'").fetchone())
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name='btc_learning_champion_events'").fetchone())
             self.assertEqual(conn.execute("SELECT count(*) FROM btc_prediction_outcomes").fetchone()[0], 0)
             memory, _ = btc_ai_tools.execute(conn, "search_personal_memory",
                 {"kind": "all", "horizon": 5})

@@ -222,6 +222,12 @@ def loop(database, fetch, alive=lambda:True):
                         result=advance(conn,raw,end,ident,model,start)
                         conn.commit()
                         atomic_json(ASSETS/"btc-minute-summary.json",result)
+                        try:
+                            from btc_desk import run_local
+                            run_local(conn)
+                        except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,ArithmeticError) as error:
+                            # A desk report must never stop the collector or replace its healthy output.
+                            print("Local BTC desk unavailable:",type(error).__name__,flush=True)
                 last_end=end
                 retry_delay=5
             except (OSError,sqlite3.Error,ValueError,KeyError,TypeError,OverflowError) as error:

@@ -27,10 +27,11 @@ class PaperPositionLifecycleTests(unittest.TestCase):
         self.conn.close()
         self.temp.cleanup()
 
-    def trade(self, price, identity):
+    def trade(self, price, identity, exchange_at=None):
         at = time.time()
+        exchange_at = at if exchange_at is None else exchange_at
         event = normalize_message({"type": "trades", "sy": "BTCUSD", "p": str(price),
-            "s": 1, "t": int(at * 1_000_000), "ts": int(at * 1_000_000), "id": identity},
+            "s": 1, "t": int(exchange_at * 1_000_000), "ts": int(at * 1_000_000), "id": identity},
             received_at=at)
         persist_batch(self.database, [event])
         return event["event_id"]
@@ -160,6 +161,18 @@ class PaperPositionLifecycleTests(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as conn:
             self.assertEqual(paper.current(conn, position_id)["state"], "PENDING_ENTRY")
             self.assertEqual(conn.execute("SELECT count(*) FROM btc_market_events").fetchone()[0], 2)
+
+    def test_late_arriving_older_tick_cannot_trigger_a_bracket_exit(self):
+        position_id = self.setup("LONG", 100, 110, 90, "out-of-order-tick")
+        base = time.time()
+        self.trade(99, "ordered-entry", exchange_at=base)
+        self.trade(99.5, "newer-observation", exchange_at=base + 2)
+        self.trade(89, "late-stop-tick", exchange_at=base + 1)
+        with closing(sqlite3.connect(self.database)) as conn:
+            current = paper.current(conn, position_id)
+            self.assertEqual(current["state"], "POSITION_MONITORING")
+            self.assertIsNone(current["exit_price"])
+            self.assertEqual(current["last_observed_price"], 99.5)
 
     def test_original_decision_and_lifecycle_events_are_append_only(self):
         position_id = self.setup("LONG", 100, 110, 90, "immutable")

@@ -41,12 +41,14 @@ def timeframes(conn, as_of):
     return result
 
 
-def research_rows(conn, run, horizon, start, end, issued_after=0):
+def research_rows(conn, run, horizon, start, end, issued_after=0, limit=360):
     """Non-overlapping forecasts with features identifiable at issue time."""
+    if not isinstance(limit, int) or not 1 <= limit <= 1500:
+        raise ValueError("Research retrieval limit is outside the bounded range")
     rows = conn.execute("""SELECT candle,probability,benchmark,actual FROM btc_learning_predictions
         WHERE run=? AND horizon=? AND candle>? AND candle+?<? AND actual IS NOT NULL
-        AND issued_at>? AND issued_at>=candle+60 AND issued_at<candle+120 ORDER BY candle LIMIT 360""",
-        (run,horizon,start,horizon*60,end,issued_after)).fetchall()
+        AND issued_at>? AND issued_at>=candle+60 AND issued_at<candle+120 ORDER BY candle LIMIT ?""",
+        (run,horizon,start,horizon*60,end,issued_after,limit)).fetchall()
     if not rows:
         return []
     candles = {t:(h,l,c) for t,h,l,c in conn.execute(

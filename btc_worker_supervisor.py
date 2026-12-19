@@ -28,8 +28,8 @@ def build_commands(root, database, supervisor_pid, system_python=sys.executable,
         "paper_learning": [str(ml_python), str(root / "btc_learning.py"), "--follow", str(supervisor_pid)],
     }
     if openai_enabled:
-        app_python = Path(app_python or root / ".jarvis/app-env/bin/python").resolve()
-        commands["openai_research"] = [str(app_python), str(root / "btc_ai.py"),
+        app_python = os.path.abspath(app_python or root / ".jarvis/app-env/bin/python")
+        commands["openai_research"] = [app_python, str(root / "btc_ai.py"),
             "--follow", str(supervisor_pid), "--external-learning-supervisor"]
     return commands
 
@@ -48,19 +48,27 @@ def _monitoring_enabled(database):
 def _health(database, state, children, restarts, error=None):
     child_state = {name: ("running" if proc and proc.poll() is None else "stopped")
                    for name, proc in children.items()}
-    with closing(sqlite3.connect(database, timeout=5)) as conn, conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS btc_worker_supervisor_health(
-            id INTEGER PRIMARY KEY CHECK(id=1), pid INTEGER NOT NULL, state TEXT NOT NULL,
-            updated_at_utc REAL NOT NULL, children_json TEXT NOT NULL,
-            restart_counts_json TEXT NOT NULL, last_error TEXT)""")
-        conn.execute("""INSERT INTO btc_worker_supervisor_health
-            (id,pid,state,updated_at_utc,children_json,restart_counts_json,last_error)
-            VALUES (1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-            pid=excluded.pid,state=excluded.state,updated_at_utc=excluded.updated_at_utc,
-            children_json=excluded.children_json,restart_counts_json=excluded.restart_counts_json,
-            last_error=excluded.last_error""",
-            (os.getpid(), state, time.time(), json.dumps(child_state, sort_keys=True),
-             json.dumps(restarts, sort_keys=True), error))
+    for attempt in range(3):
+        try:
+            with closing(sqlite3.connect(database, timeout=0.5)) as conn, conn:
+                conn.execute("""CREATE TABLE IF NOT EXISTS btc_worker_supervisor_health(
+                    id INTEGER PRIMARY KEY CHECK(id=1), pid INTEGER NOT NULL, state TEXT NOT NULL,
+                    updated_at_utc REAL NOT NULL, children_json TEXT NOT NULL,
+                    restart_counts_json TEXT NOT NULL, last_error TEXT)""")
+                conn.execute("""INSERT INTO btc_worker_supervisor_health
+                    (id,pid,state,updated_at_utc,children_json,restart_counts_json,last_error)
+                    VALUES (1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                    pid=excluded.pid,state=excluded.state,updated_at_utc=excluded.updated_at_utc,
+                    children_json=excluded.children_json,restart_counts_json=excluded.restart_counts_json,
+                    last_error=excluded.last_error""",
+                    (os.getpid(), state, time.time(), json.dumps(child_state, sort_keys=True),
+                     json.dumps(restarts, sort_keys=True), error))
+            return True
+        except sqlite3.OperationalError as exception:
+            if "locked" not in str(exception).lower() or attempt == 2:
+                return False
+            time.sleep(0.1 * (attempt + 1))
+    return False
 
 
 def _stop_children(children):
@@ -87,16 +95,20 @@ def run(database, *, root=ROOT, system_python=sys.executable, ml_python=ML_PYTHO
         raise FileNotFoundError("BTC supervisor refuses to initialize a missing Jarvis database")
     stop = stop or threading.Event()
     lock_path = database.parent / "btc-worker-supervisor.lock"
-    if openai_enabled is None:
-        openai_enabled = os.getenv("JARVIS_BTC_OPENAI_ENABLED") == "1"
+    # Old LaunchAgents can still advertise JARVIS_BTC_OPENAI_ENABLED=1. Never
+    # spawn the paid research child; keep market ingestion and learning running.
     commands = build_commands(root, database, os.getpid(), system_python, ml_python,
-                              openai_enabled=openai_enabled, app_python=app_python)
+                              openai_enabled=False, app_python=app_python)
     children = {name: None for name in commands}
     next_attempt = {name: 0.0 for name in commands}
     delays = {name: 2 for name in commands}
     started_at = {}
     restarts = {name: 0 for name in commands}
     last_error = None
+    monitoring_enabled = False
+    last_health_write = 0.0
+    last_health_signature = None
+    last_health_warning = 0.0
     with lock_path.open("ab") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -104,7 +116,13 @@ def run(database, *, root=ROOT, system_python=sys.executable, ml_python=ML_PYTHO
             return "already_running"
         try:
             while not stop.is_set():
-                enabled = _monitoring_enabled(database)
+                try:
+                    monitoring_enabled = _monitoring_enabled(database)
+                    if last_error and last_error.startswith("monitoring state read deferred"):
+                        last_error = None
+                except sqlite3.OperationalError as error:
+                    last_error = "monitoring state read deferred: " + ("database locked" if "locked" in str(error).lower() else type(error).__name__)
+                enabled = monitoring_enabled
                 now = time.monotonic()
                 if not enabled:
                     _stop_children(children)
@@ -128,12 +146,24 @@ def run(database, *, root=ROOT, system_python=sys.executable, ml_python=ML_PYTHO
                         try:
                             children[name] = popen(command, cwd=str(root), stdin=subprocess.DEVNULL)
                             started_at[name] = now
+                            if last_error and last_error.startswith((f"{name} exited with status",
+                                                                     f"{name} spawn failed:")):
+                                last_error = None
                         except OSError as error:
                             last_error = f"{name} spawn failed: {type(error).__name__}"
                             next_attempt[name] = now + delays[name]
                             delays[name] = next_restart_delay(delays[name])
                     state = "running" if all(children.values()) else "degraded"
-                _health(database, state, children, restarts, last_error)
+                child_state = {name: ("running" if proc and proc.poll() is None else "stopped")
+                               for name, proc in children.items()}
+                signature = (state, tuple(sorted(child_state.items())), tuple(sorted(restarts.items())), last_error)
+                if signature != last_health_signature or time.monotonic() - last_health_write >= 10:
+                    if _health(database, state, children, restarts, last_error):
+                        last_health_signature = signature
+                        last_health_write = time.monotonic()
+                    elif time.monotonic() - last_health_warning >= 30:
+                        print("BTC supervisor health write deferred during database contention", file=sys.stderr, flush=True)
+                        last_health_warning = time.monotonic()
                 stop.wait(sleep_seconds)
         finally:
             _stop_children(children)
@@ -142,7 +172,7 @@ def run(database, *, root=ROOT, system_python=sys.executable, ml_python=ML_PYTHO
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Supervise the BTC feed and local learner; OpenAI research is opt-in.")
+    parser = argparse.ArgumentParser(description="Supervise the BTC feed and local learner; paid research is disabled.")
     parser.add_argument("--database", default=str(ROOT / ".jarvis/specialists.db"))
     args = parser.parse_args()
     stop = threading.Event()

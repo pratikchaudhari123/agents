@@ -52,3 +52,16 @@ class FeedbackTests(unittest.TestCase):
         gateway = lambda **_: SimpleNamespace(status="completed",output_text='{"evidence_ids":["invented"]}')
         with self.assertRaises(ValueError):
             select_answer(gateway,"trend",[],desk,{},60)
+
+    def test_evidence_schema_contains_only_available_cards(self):
+        desk = {"at":60,"state":"running","analysts":[{"name":"Trend","evidence":{"return":1}}]}
+
+        def gateway(**kwargs):
+            allowed = kwargs["text_format"]["schema"]["properties"]["evidence_ids"]["items"]["enum"]
+            self.assertEqual(allowed, ["desk-0", "autonomy-status"])
+            return SimpleNamespace(status="completed", output_text='{"evidence_ids":["autonomy-status"],"delegate":false}')
+
+        answer, delegated = select_answer(gateway, "Next review?", [], desk, {}, 60,
+                                          allow_delegate=True, autonomy={"enabled": True})
+        self.assertIn("Supervised BTC improvement", answer)
+        self.assertFalse(delegated)

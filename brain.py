@@ -1,6 +1,8 @@
 """Durable, owner-curated knowledge in the dedicated Jarvis database."""
 from pathlib import Path
 import json
+import re
+from recall import terms
 
 import psycopg
 from dotenv import dotenv_values
@@ -14,6 +16,50 @@ INITIAL_KNOWLEDGE = (
     ("technical_infrastructure", "local-stack", "Flask dashboard at http://127.0.0.1:8765, OpenAI Responses API, SQLite application state, and dedicated PostgreSQL memory container krishna-jarvis-memory on port 55439."),
     ("previous_decisions", "preserve-services", "Preserve existing Docker services, trading systems, and local development projects. Require owner approvals for sensitive actions."),
 )
+
+
+PROJECTS = {"agents", "sandbox"}
+_CORRECTION_SECRET = re.compile(
+    r"BEGIN [A-Z ]*PRIVATE KEY|sk-(?:proj-)?[a-z0-9_-]{12,}|"
+    r"(?:api[ _-]?key|password|credential|access[ _-]?token|refresh[ _-]?token|"
+    r"totp|otp|pin)\s*[:=]|bearer\s+[a-z0-9._~+/=-]{12,}|"
+    r"(?:gh[pousr]_[a-z0-9]{12,}|AKIA[A-Z0-9]{16})", re.I)
+
+
+def correction_input(project, topic, correction, allow_context=False):
+    if not isinstance(project, str) or project not in PROJECTS:
+        raise ValueError("Choose the Jarvis or Sandbox workspace.")
+    if not isinstance(topic, str) or not isinstance(correction, str) or type(allow_context) is not bool:
+        raise ValueError("Provide a correction topic, text, and boolean context consent.")
+    topic, correction = " ".join(topic.split()).casefold(), correction.strip()
+    if not 3 <= len(topic) <= 80 or not terms(topic) or not 1 <= len(correction) <= 600:
+        raise ValueError("Use a 3–80 character topic and a 1–600 character correction.")
+    if _CORRECTION_SECRET.search(topic + " " + correction) or any(
+            ord(c) < 32 and c not in "\n\t" for c in correction):
+        raise ValueError("Do not save credentials or control characters as corrections.")
+    return project, topic, correction, allow_context
+
+
+def matching_corrections(rows, project, query, *, for_context=False, limit=3):
+    """Match complete topic terms, using only the latest revision in the workspace."""
+    words, latest = terms(query[:2500]), {}
+    for row in rows:
+        if row["project"] == project and row["revision"] > latest.get(row["topic"], {}).get("revision", 0):
+            latest[row["topic"]] = row
+    matches = [row for row in latest.values()
+               if (topic := terms(row["topic"])) and topic <= words
+               and (not for_context or row["allow_context"])
+               and not _CORRECTION_SECRET.search(row["topic"] + " " + row["correction"])]
+    return sorted(matches, key=lambda row: (-len(terms(row["topic"])), -row["revision"]))[:limit]
+
+
+def _correction_public(row, include_text=False):
+    keys = ("revision", "project", "topic", "allow_context", "source")
+    result = {key: row[key] for key in keys}
+    result["recorded_at"] = row["recorded_at"].isoformat()
+    if include_text:
+        result["correction"] = row["correction"]
+    return result
 
 
 class Brain:
@@ -69,6 +115,52 @@ class Brain:
                 ON CONFLICT (category, key) DO UPDATE
                 SET content = EXCLUDED.content, updated_at = now()
             """, (category, key, content))
+
+    def remember_correction(self, project, topic, correction, allow_context=False):
+        fields = correction_input(project, topic, correction, allow_context)
+        with self.connect() as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS jarvis_owner_corrections (
+                    revision bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    project text NOT NULL CHECK (project IN ('agents','sandbox')),
+                    topic text NOT NULL,
+                    correction text NOT NULL,
+                    allow_context boolean NOT NULL DEFAULT false,
+                    source text NOT NULL DEFAULT 'owner-explicit',
+                    recorded_at timestamptz NOT NULL DEFAULT now()
+                )
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS jarvis_owner_corrections_topic_idx
+                ON jarvis_owner_corrections (project, topic, revision DESC)
+            """)
+            row = conn.execute("""
+                INSERT INTO jarvis_owner_corrections (project, topic, correction, allow_context)
+                VALUES (%s, %s, %s, %s)
+                RETURNING revision, project, topic, allow_context, source, recorded_at
+            """, fields).fetchone()
+        return _correction_public(row)
+
+    def corrections_for(self, project, query, *, for_context=False, limit=3):
+        if not isinstance(project, str) or project not in PROJECTS:
+            raise ValueError("Unknown correction workspace.")
+        if not isinstance(query, str) or not query.strip():
+            return []
+        with self.connect() as conn:
+            if not conn.execute(
+                "SELECT to_regclass('jarvis_owner_corrections') AS present"
+            ).fetchone()["present"]:
+                return []
+            rows = conn.execute("""
+                SELECT * FROM (
+                    SELECT DISTINCT ON (topic) revision, project, topic, correction,
+                        allow_context, source, recorded_at
+                    FROM jarvis_owner_corrections WHERE project = %s
+                    ORDER BY topic, revision DESC
+                ) AS latest ORDER BY revision DESC LIMIT 200
+            """, (project,)).fetchall()
+        return [_correction_public(row, True) for row in matching_corrections(
+            rows, project, query, for_context=for_context, limit=max(1, min(5, int(limit))))]
 
     def import_archive(self, rows):
         """Upsert a reviewed batch in one transaction, independently of curated facts."""

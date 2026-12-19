@@ -1,6 +1,7 @@
 """A local IPC bridge to the existing SmartAPI connector, without retaining login inputs."""
 from collections import deque
 import json
+from ipaddress import ip_address
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,19 @@ CONFIG = (
 )
 
 
+def broker_configuration_valid(environment=None, path=None):
+    env = os.environ if environment is None else environment
+    try:
+        config = dotenv_values(ROOT / ".env" if path is None else path, interpolate=False)
+        values = [(env.get(key) or config.get(key) or "").strip() for key in CONFIG[:3]]
+        if not all(values):
+            return False
+        ip_address(values[2])
+        return True
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 class LocalAngelError(RuntimeError):
     def __init__(self, message, status=503):
         super().__init__(message)
@@ -31,6 +45,7 @@ class LocalAngel:
         self.lock = threading.Lock()
         self.attempt_lock = threading.Lock()
         self.attempts = deque()
+        self.started_ms = 0
         self.connected = False
 
     def start(self):
@@ -42,7 +57,8 @@ class LocalAngel:
         try:
             return subprocess.Popen(
                 [str(ROOT / "node_modules/.bin/tsx"), str(BASE / "angel_one_bridge.mts"),
-                 str(ROOT / "server/angelOne.service.ts"), str(BASE / ".jarvis/angel_one_instruments.json")],
+                 str(ROOT / "server/angelOne.service.ts"), str(BASE / ".jarvis/angel_one_instruments.json"),
+                 str(BASE / ".jarvis/angel_live_options.json")],
                 cwd=BASE, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True,
             )
@@ -53,6 +69,7 @@ class LocalAngel:
         with self.lock:
             if not self.process or self.process.poll() is not None:
                 self.connected = False
+                self.started_ms = int(time.time() * 1000)
                 self.process = self.start()
             try:
                 self.process.stdin.write(json.dumps({"action": action, **arguments}) + "\n")

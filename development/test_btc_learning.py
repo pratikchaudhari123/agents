@@ -10,7 +10,8 @@ from unittest.mock import patch
 import btc_learning
 from btc_ai import assessment_findings, quota_wait
 from btc_learning import (COST_BPS, compare, data_coverage, execution, execution_details, forward, journal,
-                          paper_performance, publish,
+                          paper_performance, publish, qualify_model, register_champion,
+                          champion, rollback_champion, training_due,
                           non_overlapping, samples, score, walk_forward_folds)
 from btc_strategy_trials import funding_overlap
 
@@ -20,6 +21,188 @@ def candle(t, close=100.0):
 
 
 class LearningTests(unittest.TestCase):
+    def test_champion_versions_are_immutable_and_rollback_preserves_history(self):
+        db = sqlite3.connect(":memory:")
+        journal(db)
+        first = register_champion(db, horizon=1, run_id="r1", model_name="logistic",
+            model={"kind":"logistic","coef":[1]}, feature_config={"fallbacks":{}},
+            validation={"holdout_n":250}, now=1)
+        second = register_champion(db, horizon=1, run_id="r2", model_name="logistic",
+            model={"kind":"logistic","coef":[2]}, feature_config={"fallbacks":{}},
+            validation={"holdout_n":300}, now=2)
+        self.assertNotEqual(first["version_id"], second["version_id"])
+        self.assertEqual(champion(db, 1)["version_id"], second["version_id"])
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("UPDATE btc_learning_champion_versions SET model_name='changed' WHERE version_id=?",
+                       (first["version_id"],))
+        rollback = rollback_champion(db, 1, now=3, expected_version_id=second["version_id"])
+        self.assertTrue(rollback["rolled_back"])
+        self.assertEqual(champion(db, 1)["version_id"], first["version_id"])
+        self.assertEqual(db.execute("SELECT count(*) FROM btc_learning_champion_events").fetchone()[0], 3)
+        db.close()
+
+    def test_rollback_requires_expected_active_version_and_refuses_stale_request(self):
+        db = sqlite3.connect(":memory:")
+        journal(db)
+        config = {"fallbacks": {}}
+        first = register_champion(db, horizon=1, run_id="r1", model_name="logistic",
+            model={"coef": [1]}, feature_config=config, validation={"holdout_n":250}, now=1)
+        second = register_champion(db, horizon=1, run_id="r2", model_name="logistic",
+            model={"coef": [2]}, feature_config=config, validation={"holdout_n":300}, now=2)
+        third = register_champion(db, horizon=1, run_id="r3", model_name="logistic",
+            model={"coef": [3]}, feature_config=config, validation={"holdout_n":350}, now=3)
+
+        missing = rollback_champion(db, 1, now=4)
+        stale = rollback_champion(db, 1, now=5, expected_version_id=second["version_id"])
+        self.assertFalse(missing["rolled_back"])
+        self.assertFalse(stale["rolled_back"])
+        self.assertEqual(champion(db, 1)["version_id"], third["version_id"])
+        self.assertEqual(db.execute("SELECT count(*) FROM btc_learning_champion_events").fetchone()[0], 3)
+
+        current = rollback_champion(db, 1, now=6, expected_version_id=third["version_id"])
+        self.assertTrue(current["rolled_back"])
+        self.assertEqual(champion(db, 1)["version_id"], second["version_id"])
+        self.assertEqual(db.execute("SELECT count(*) FROM btc_learning_champion_events").fetchone()[0], 4)
+
+        previous = rollback_champion(db, 1, now=7, expected_version_id=second["version_id"])
+        self.assertTrue(previous["rolled_back"])
+        self.assertEqual(champion(db, 1)["version_id"], first["version_id"])
+        self.assertEqual(db.execute("SELECT count(*) FROM btc_learning_champion_events").fetchone()[0], 5)
+
+        reactivated = register_champion(db, horizon=1, run_id="r2", model_name="logistic",
+            model={"coef": [2]}, feature_config=config, validation={"holdout_n":300}, now=8)
+        self.assertTrue(reactivated["changed"])
+        self.assertEqual(reactivated["version_id"], second["version_id"])
+        self.assertEqual(reactivated["prior_version"], first["version_id"])
+        reactivation_rollback = rollback_champion(db, 1, now=9,
+            expected_version_id=reactivated["version_id"])
+        self.assertTrue(reactivation_rollback["rolled_back"])
+        self.assertEqual(champion(db, 1)["version_id"], first["version_id"])
+        self.assertEqual(db.execute("SELECT count(*) FROM btc_learning_champion_events").fetchone()[0], 7)
+        db.close()
+
+    def test_automatic_model_qualification_requires_cost_stressed_paper_edge(self):
+        candidate = {"brier":.20,"paper_performance":{"overall":{"trades":80,
+            "stress_24bps_net_bps":120,"profit_factor":1.2}}}
+        result = {"holdout_non_overlapping":True,"n_test":250,"direction_gate":True,
+            "candidate":"logistic","models":{"logistic":candidate},
+            "incumbent":{"brier":.205},"baseline":{"brier":.21}}
+        self.assertTrue(qualify_model(result)["qualified"])
+        candidate["paper_performance"]["overall"]["stress_24bps_net_bps"] = -1
+        self.assertFalse(qualify_model(result)["qualified"])
+
+    def test_explicit_training_request_bypasses_daily_incremental_bar_threshold(self):
+        self.assertTrue(training_due(True, False, ("ready", 100), 0))
+        self.assertTrue(training_due(False, True, None, 0))
+        self.assertFalse(training_due(False, True, ("ready", 100), 1439))
+        self.assertTrue(training_due(False, True, ("ready", 100), 1440))
+
+    def test_persistent_training_request_runs_and_saves_worker_result(self):
+        db = sqlite3.connect(":memory:")
+        journal(db)
+        import btc_autonomy
+        btc_autonomy.initialize(db, now=900)
+        db.execute("INSERT INTO btc_learning_runs(id,at,cutoff,latest,state,report,models) "
+                   "VALUES('prior',900,0,0,'shadow testing','{}','{}')")
+        request = btc_autonomy.enqueue(db, kind="training", title="test candidate",
+            hypothesis="test durable handoff", experiment=None, evidence_ids=[],
+            params={"horizon":5,"incumbent_run":"prior"}, now=1000)
+
+        def train(connection, force=False):
+            self.assertTrue(force)
+            self.assertEqual(connection.execute("SELECT state FROM btc_improvement_queue WHERE id=?",
+                                                (request["queue_id"],)).fetchone()[0], "running")
+            connection.execute("INSERT INTO btc_learning_runs(id,at,cutoff,latest,state,report,models) "
+                "VALUES('candidate',1001,1,2,'shadow testing','{\"training\":true}','{}')")
+            connection.commit()
+
+        with patch("btc_learning.cycle", side_effect=train) as run:
+            self.assertTrue(btc_learning.run_training_request(db))
+        run.assert_called_once_with(db, force=True)
+        state, result = db.execute("SELECT state,result_json FROM btc_improvement_queue WHERE id=?",
+                                   (request["queue_id"],)).fetchone()
+        self.assertEqual(state, "completed")
+        self.assertEqual(json.loads(result)["run_id"], "candidate")
+        db.close()
+
+    def test_promoted_volatility_feature_is_applied_and_versioned_on_forecast(self):
+        db = sqlite3.connect(":memory:")
+        journal(db)
+        model = {"kind":"logistic","center":[0]*8,"scale":[1]*8,
+                 "coef":[0]*8,"intercept":1.0}
+        registered = register_champion(db, horizon=1, run_id="train-1", model_name="logistic",
+            model=model, feature_config={"version":"features-v1",
+                "fallbacks":{"wide_range_fallback":True},"baseline_probability":.5},
+            validation={"holdout_n":240}, now=10)
+        end = (int(__import__("time").time()) // 60) * 60 - 60
+        candles = [candle(end - 15*60 + i*60) for i in range(16)]
+        candles[-1] = (end, 100, 104, 96, 100, 1)
+        forward(db, candles, "run-live", {"1":{"model":model,"baseline":.6}}, now=end+80)
+        saved = db.execute("SELECT probability,action,model_version FROM btc_learning_predictions").fetchone()
+        self.assertEqual(saved[0], .5)
+        self.assertEqual(saved[1], "NO TRADE")
+        self.assertEqual(saved[2], registered["version_id"])
+        event = json.loads(db.execute("SELECT payload FROM btc_agent_decision_events WHERE event_type='PREDICTION_ISSUED'").fetchone()[0])
+        self.assertEqual(event["feature_version"], __import__("hashlib").sha256(
+            json.dumps(champion(db,1)["feature_config"],sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()[:16])
+        db.close()
+
+    def test_learning_cycle_commits_between_write_stages(self):
+        class Connection:
+            def __init__(self):
+                self.raw = sqlite3.connect(":memory:")
+                self.commits = 0
+                self.raw.executescript("""
+                    CREATE TABLE btc_learning_runs(id TEXT,latest INTEGER,models TEXT,at INTEGER,state TEXT);
+                    CREATE TABLE btc_direction_reviews(review_id INTEGER PRIMARY KEY,created_at_utc REAL);
+                    CREATE TABLE stage_checkpoints(name TEXT);
+                """)
+                now = int(__import__("time").time())
+                latest = (now // 60) * 60 - 120
+                self.raw.execute("INSERT INTO btc_learning_runs VALUES ('ready',?,?,?,'shadow testing')",
+                                 (latest, "{}", now - 10))
+                self.raw.commit()
+
+            @property
+            def in_transaction(self):
+                return self.raw.in_transaction
+
+            def execute(self, *args, **kwargs):
+                return self.raw.execute(*args, **kwargs)
+
+            def commit(self):
+                self.commits += 1
+                self.raw.commit()
+
+        conn = Connection()
+        t = (int(__import__("time").time()) // 60) * 60 - 60
+        live = [candle(t)]
+
+        def stage(name, result=None):
+            self.assertFalse(conn.in_transaction, name + " inherited a previous write transaction")
+            conn.execute("INSERT INTO stage_checkpoints VALUES (?)", (name,))
+            return result
+
+        with patch("btc_learning.bars", return_value=live), \
+             patch("btc_learning.score", side_effect=lambda *_: stage("score")), \
+             patch("btc_learning.forward", side_effect=lambda *_: stage("forward")), \
+             patch("btc_learning.review_feedback", side_effect=lambda *_: stage("feedback")), \
+             patch("btc_learning.autonomous_step", side_effect=lambda *_: stage("autonomous")), \
+             patch("btc_learning.strategy_step", side_effect=lambda *_: stage("strategy")), \
+             patch("btc_direction_review.persist", side_effect=lambda *_: stage("direction review")), \
+             patch("btc_learning.paper_ledger.consolidate", side_effect=lambda *_: stage("ledger", 1)), \
+             patch("btc_learning.paper_ledger.publish"), \
+             patch("btc_learning.lead.execute_next", side_effect=lambda *_: stage("lead research")), \
+             patch("btc_learning.lead.forward_followup", side_effect=lambda *_: stage("follow-up")), \
+             patch("btc_learning.lead.abstention_step", side_effect=lambda *_: stage("abstention")), \
+             patch("btc_learning.publish"):
+            btc_learning.cycle(conn)
+
+        names = [row[0] for row in conn.execute("SELECT name FROM stage_checkpoints")]
+        self.assertEqual(names, ["score", "forward", "feedback", "direction review"])
+        self.assertGreaterEqual(conn.commits, len(names))
+        conn.raw.close()
+
     def test_training_examples_require_contiguous_causal_windows(self):
         rows = [candle(60*i) for i in range(30) if i != 17]
         self.assertEqual(list(samples(rows,5)), [])
@@ -117,7 +300,7 @@ class LearningTests(unittest.TestCase):
         self.assertTrue(funding_overlap(28760,28800))
         self.assertFalse(funding_overlap(28860,28920))
 
-    def test_net_return_is_unpriced_when_a_funding_boundary_is_crossed(self):
+    def test_legacy_direction_is_scored_without_simulated_fill(self):
         with closing(sqlite3.connect(":memory:")) as db, db:
             journal(db)
             start, decision = 27840, 28740
@@ -131,7 +314,7 @@ class LearningTests(unittest.TestCase):
             event = db.execute("""SELECT payload FROM btc_agent_decision_events
                 WHERE event_type='OUTCOME_VERIFIED'""").fetchone()[0]
             self.assertEqual(json.loads(event)["realized_net_status"],
-                             "funding_boundary_without_verified_rate")
+                             "analysis_only_no_simulated_fill")
 
     def test_restart_deduplicates_prediction_and_waits_for_outcome(self):
         with closing(sqlite3.connect(":memory:")) as db, db:

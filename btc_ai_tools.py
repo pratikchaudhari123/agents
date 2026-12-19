@@ -46,6 +46,36 @@ TOOLS = [
     _schema("get_data_quality", "Read current market storage freshness, missing-minute and conflict counts.", {}),
     _schema("get_agent_health", "Read BTC monitor and market-stream worker state without exposing internal error details.", {}),
     _schema("get_strategy_performance", "Read closed historical replay and persisted paper-position results with their limitations.", {}),
+    _schema("search_historical_candles", "Search bounded archived BTC candles. BTCUSD Delta is collector-labelled; BTCUSDT candle venue is not recorded. Keep instruments separate.", {
+        "instrument": {"type": "string", "enum": ["BTCUSD", "BTCUSDT"]},
+        "timeframe": {"type": "string", "enum": sorted(TIMEFRAMES)},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+        "before_utc": {"type": "string"}}),
+    _schema("search_historical_paper_trades", "Search one historical BTC ledger at a time; each source keeps its instrument and P&L meaning separate.", {
+        "source": {"type": "string", "enum": ["pratik_trading", "agentdashboard", "gemini_delta"]},
+        "side": {"type": "string", "enum": ["ALL", "LONG", "SHORT"]},
+        "outcome": {"type": "string", "enum": ["ALL", "PROFIT", "LOSS"]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 15}}),
+    _schema("search_historical_predictions", "Search historical BTC signal and prediction records without treating them as verified trade outcomes.", {
+        "source": {"type": "string", "enum": ["krishna_ai_trader", "agentdashboard"]},
+        "side": {"type": "string", "enum": ["ALL", "LONG", "SHORT"]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10}}),
+    _schema("search_legacy_project_predictions", "Inspect bounded BTC/USDT predictions from a previous Jarvej project. Its old outcomes were randomized/synthetic and are never verified labels or P&L.", {
+        "side": {"type": "string", "enum": ["ALL", "BUY", "SELL", "HOLD"]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10}}),
+    _schema("search_trade_postmortems", "Read bounded historical BTC trade post-mortems; narratives are not verified causal labels.", {
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10}}),
+    _schema("search_failure_patterns", "Read recorded BTC failure patterns with sample-size limitations; stored patterns are not proof a strategy was rejected or improved.", {
+        "limit": {"type": "integer", "minimum": 1, "maximum": 25}}),
+    _schema("search_rejected_strategies", "Check the historical source for a dedicated rejected-strategy registry; return unavailable rather than treating failure notes as strategy trials.", {
+        "limit": {"type": "integer", "minimum": 1, "maximum": 25}}),
+    _schema("search_historical_market_data", "Search recorded BTCUSDT Binance market series or separate BTCUSD Delta ticker, funding, open-interest, and order-book archives; unavailable data is explicit.", {
+        "series": {"type": "string", "enum": ["funding_rate", "open_interest", "liquidations", "delta_open_interest", "delta_funding_rate", "delta_ticker", "delta_orderbook"]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 30}}),
+    _schema("search_historical_memory", "Retrieve a few relevant BTC lessons from the existing local Jarvis archive; not a source of verified market labels.", {
+        "query": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 5}}),
+    _schema("get_historical_data_catalog", "Inspect counts, time ranges, provenance and quarantine status across existing BTC knowledge sources; does not copy data.", {}),
 ]
 _TOOL_MAP = {item["name"]: item for item in TOOLS}
 
@@ -200,6 +230,34 @@ def execute(conn, name, args, now=None):
     now = time.time() if now is None else now
     if name not in _TOOL_MAP or not isinstance(args, dict):
         raise ValueError("Unknown research tool or invalid arguments")
+    if name in {"search_historical_candles", "search_historical_paper_trades",
+                "search_historical_predictions",
+                "search_legacy_project_predictions",
+                "search_trade_postmortems", "search_failure_patterns", "search_rejected_strategies",
+                "search_historical_market_data", "search_historical_memory",
+                "get_historical_data_catalog"}:
+        import btc_historical
+
+        if name == "search_historical_candles":
+            return btc_historical.search_candles(**args)
+        if name == "search_historical_paper_trades":
+            return btc_historical.search_paper_trades(**args)
+        if name == "search_historical_predictions":
+            return btc_historical.search_predictions(**args)
+        if name == "search_legacy_project_predictions":
+            return btc_historical.search_legacy_project_predictions(**args)
+        if name == "search_trade_postmortems":
+            return btc_historical.search_postmortems(**args)
+        if name == "search_failure_patterns":
+            return btc_historical.search_failure_patterns(**args)
+        if name == "search_rejected_strategies":
+            return btc_historical.search_rejected_strategies(**args)
+        if name == "search_historical_market_data":
+            return btc_historical.search_market_series(**args)
+        if name == "get_historical_data_catalog":
+            catalog = btc_historical.catalog(conn)
+            return catalog, [f"historical_source:{item['source']}" for item in catalog["sources"]]
+        return btc_historical.search_memory(**args)
     if name == "get_market_snapshot":
         if not _table(conn, "btc_market_events"):
             return {"available": False, "reason": "Persistent market stream has not initialized."}, []

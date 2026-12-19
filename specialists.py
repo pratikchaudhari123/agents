@@ -172,7 +172,7 @@ class BtcSpecialist:
         with closing(self.db()) as connection, connection:
             self.record(connection, state, detail)
 
-    def start(self):
+    def start(self, *, start_market_workers=True):
         with closing(self.db()) as connection, connection:
             changed = connection.execute("UPDATE btc_specialist SET state='configuring',due=? WHERE state='running'",
                                          (time.time(),)).rowcount
@@ -186,6 +186,8 @@ class BtcSpecialist:
                     time.sleep(2)
                 time.sleep(1)
         threading.Thread(target=loop, daemon=True, name="btc-specialist").start()
+        if not start_market_workers:
+            return
         from btc_minute import run_monitor
         threading.Thread(target=run_monitor, args=(self.database, public_market),
                          daemon=True, name="btc-minute-monitor").start()

@@ -112,69 +112,8 @@ def create_setup(conn, *, decision_id, side, signal_at_utc, planned_entry, take_
                  stop_loss, size_btc, modeled_costs_bps, cost_source,
                  strategy_version, model_version, decision, market_event_id,
                  agent_id=AGENT_ID, now=None):
-    """Journal a qualified setup only; does not submit or simulate an entry fill."""
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='btc_paper_positions'").fetchone():
-        raise PositionError("Initialize the durable paper-position journal before recording setups")
-    if (side not in ("LONG", "SHORT") or not decision_id or not cost_source or
-            not market_event_id or not isinstance(decision, dict)):
-        raise PositionError("Direction, decision ID, market evidence, cost source, and decision evidence are required")
-    if decision.get("action") != side:
-        raise PositionError("Paper setup direction conflicts with its recorded prediction action")
-    entry, target, stop, size = (_positive(planned_entry, "planned entry"),
-                                _positive(take_profit, "take profit"),
-                                _positive(stop_loss, "stop loss"),
-                                _positive(size_btc, "size"))
-    try:
-        signal_at, costs = float(signal_at_utc), float(modeled_costs_bps)
-        at = time.time() if now is None else float(now)
-    except (TypeError, ValueError, OverflowError) as error:
-        raise PositionError("Invalid signal time, cost assumption, or journal time") from error
-    if not all(math.isfinite(v) for v in (signal_at, costs, at)) or signal_at <= 0 or costs < 0 or at <= 0:
-        raise PositionError("Invalid signal time, cost assumption, or journal time")
-    if signal_at - at > 10 or at - signal_at > 180:
-        raise PositionError("Paper setup signal is stale or future-dated")
-    if (side == "LONG" and not stop < entry < target) or (side == "SHORT" and not target < entry < stop):
-        raise PositionError("Entry, stop, and target do not agree with direction")
-    record = {"decision_id": str(decision_id), "agent_id": str(agent_id), "side": side,
-        "signal_at_utc": signal_at, "planned_entry": entry, "take_profit": target,
-        "stop_loss": stop, "size_btc": size, "modeled_costs_bps": costs,
-        "cost_source": str(cost_source), "strategy_version": str(strategy_version),
-        "model_version": str(model_version), "market_event_id": str(market_event_id),
-        "decision": decision}
-    serialized = _canonical(record)
-    digest = hashlib.sha256(serialized.encode()).hexdigest()
-    prior = conn.execute("SELECT position_id,decision_sha256 FROM btc_paper_positions WHERE decision_id=?",
-                         (str(decision_id),)).fetchone()
-    if prior:
-        if prior[1] != digest:
-            raise PositionError("Decision ID already exists with changed original evidence")
-        return prior[0]
-    market_tables = {row[0] for row in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('btc_market_stream_health','btc_market_events')")}
-    if market_tables != {"btc_market_stream_health", "btc_market_events"}:
-        raise PositionError("Paper setup requires initialized persistent BTC market storage")
-    health = conn.execute("SELECT state,last_event_received_utc FROM btc_market_stream_health WHERE id=1").fetchone()
-    if (health is None or health[0] != "connected" or health[1] is None or
-            abs(time.time()-health[1]) > 30):
-        raise PositionError("Paper setup requires a fresh, connected BTC market stream")
-    _market_trade(conn, market_event_id)
-    journal_health = conn.execute("SELECT state FROM btc_paper_position_health WHERE id=1").fetchone()
-    if journal_health is None or journal_health[0] != "ready":
-        raise PositionError("Paper entries are blocked until position-journal monitoring recovers")
-    ident = uuid.uuid4().hex
-    try:
-        conn.execute("""INSERT INTO btc_paper_positions
-            (position_id,decision_id,agent_id,state,side,strategy_version,model_version,signal_at_utc,
-             planned_entry,take_profit,stop_loss,size_btc,modeled_costs_bps,cost_source,decision_json,
-             decision_sha256,updated_at_utc)
-            VALUES (?,?,?,'SETUP_IDENTIFIED',?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (ident, str(decision_id), str(agent_id), side, str(strategy_version), str(model_version),
-             signal_at, entry, target, stop, size, costs, str(cost_source), serialized, digest, at))
-    except sqlite3.IntegrityError as error:
-        raise PositionError("Setup violates paper-position storage constraints") from error
-    _event(conn, f"setup:{decision_id}", ident, "STATE_TRANSITION", None,
-           "SETUP_IDENTIFIED", at, str(market_event_id), record)
-    return ident
+    """Reject new BTC setups in research-only operation."""
+    raise PositionError("BTC is analysis-only; new paper setups are disabled")
 
 
 def _market_trade(conn, event_id):
@@ -288,6 +227,8 @@ def transition(conn, position_id, new_state, *, idempotency_key, at_utc=None,
     if not row:
         raise PositionError("Unknown paper position")
     old_state, side, entry, target, stop, costs = row
+    if new_state in ("PENDING_ENTRY", "POSITION_OPEN"):
+        raise PositionError("BTC is analysis-only; new paper entries are disabled")
     if new_state not in TRANSITIONS.get(old_state, set()):
         raise PositionError(f"Illegal paper-position transition: {old_state} to {new_state}")
     changes = {"state": new_state, "updated_at_utc": at}
@@ -362,6 +303,12 @@ def monitor_trade(conn, event_id):
     event_at = raw[0]/1e6 if raw[0] else raw[1]/1e6
     if abs(time.time() - raw[1] / 1e6) > 30 or abs(time.time() - event_at) > 30:
         return None
+    if raw[0] is not None:
+        latest = conn.execute("""SELECT exchange_time_us FROM btc_market_events
+            WHERE channel='trades' AND instrument='BTCUSD' AND exchange_time_us IS NOT NULL
+            ORDER BY exchange_time_us DESC LIMIT 1""").fetchone()
+        if latest and latest[0] is not None and raw[0] < latest[0]:
+            return None
     price = _positive(raw[2], "market trade price")
     at = event_at
     position_id, state, side, entry, target, stop, costs, favorable, adverse, previous_at = row
@@ -373,19 +320,7 @@ def monitor_trade(conn, event_id):
                    at_utc=at, market_event_id=event_id, payload={"reason": reason})
         return True
     if state == "PENDING_ENTRY":
-        planned_entry = conn.execute("SELECT planned_entry FROM btc_paper_positions WHERE position_id=?",
-                                     (position_id,)).fetchone()[0]
-        crossed = price <= planned_entry if side == "LONG" else price >= planned_entry
-        bracket_invalid = (price <= stop or price >= target) if side == "LONG" else (price >= stop or price <= target)
-        if bracket_invalid:
-            transition(conn, position_id, "ENTRY_CANCELLED", idempotency_key=f"cancel-gap:{event_id}",
-                at_utc=at, payload={"reason":"market_gapped_past_entry_bracket","observed_price":price})
-            return True
-        if crossed:
-            transition(conn, position_id, "POSITION_OPEN", idempotency_key=f"entry:{event_id}",
-                              at_utc=at, market_event_id=event_id,
-                              payload={"reason":"planned_limit_observed","observed_price":price})
-        return True
+        return None  # retain legacy pending records without opening them
     direction = 1 if side == "LONG" else -1
     excursion = 10000 * direction * (price/entry-1)
     _observe_extreme(conn, (position_id,state,favorable,adverse,previous_at), event_id, at, price, excursion)

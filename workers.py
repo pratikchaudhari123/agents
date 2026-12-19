@@ -80,3 +80,32 @@ class Workers:
                 except sqlite3.Error:
                     self.stop.wait(5)
         threading.Thread(target=loop,daemon=True,name="jarvis-worker").start()
+
+
+def task_history(workers_path, codex_path, shared_path, limit=30):
+    """Read recent status across existing queues without copying task content."""
+    import math
+    from pathlib import Path
+    limit = max(1, min(int(limit), 50))
+    sources = (
+        ("background", workers_path, "SELECT id,status,created,'' FROM jobs ORDER BY created DESC LIMIT ?"),
+        ("codex", codex_path, "SELECT id,status,created,'' FROM missions ORDER BY created DESC LIMIT ?"),
+        ("project_ai", shared_path, """SELECT j.id,j.state,j.created,s.project FROM jobs j
+             JOIN shared_jobs s USING(id) WHERE s.project IN ('agents','sandbox')
+             ORDER BY j.created DESC LIMIT ?"""),
+    )
+    result, unavailable = [], []
+    for source, filename, sql in sources:
+        try:
+            db = Path(filename).resolve(strict=True)
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=.2)) as c:
+                c.execute("PRAGMA query_only=ON")
+                rows = c.execute(sql, (limit,)).fetchall()
+        except (OSError, sqlite3.Error):
+            unavailable.append(source)
+            continue
+        for ident, state, created, project in rows:
+            if isinstance(created, (int, float)) and math.isfinite(created):
+                result.append(dict(id=ident, state=state, created=created, source=source, project=project or "agents"))
+    result.sort(key=lambda row:(row["created"],row["source"],row["id"]), reverse=True)
+    return {"jobs":result[:limit],"unavailable":unavailable}
