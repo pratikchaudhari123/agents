@@ -167,6 +167,26 @@ def run(database, interval=300, probe=None, clock=lambda: datetime.now(timezone.
                 quality.record(HEALTH, checks)
                 if not last_daily or not 0 <= (now - datetime.fromisoformat(last_daily[0])).total_seconds() < 86400:
                     quality.record(DAILY, evaluate_window(conn, (now - timedelta(days=1)).isoformat()))
+            # Reuse the existing scheduled ledger and Codex intake. The first
+            # observation only records evidence; a matching later tick is needed
+            # before an investigation can be queued. No patch is applied here.
+            if probe is None and not database.with_name("intelligence.pause").exists():
+                import os
+                from improvement_intake import SCHEDULED, collect, enqueue_confirmed, prior_scheduled_checks
+                from codex_missions import CodexMissions
+                prior = prior_scheduled_checks(conn, now)
+                observed = []
+                def record_probe(name, passed, evidence):
+                    observed.append({"name": name,
+                                     "state": "observed" if passed is None else "pass" if passed else "fail",
+                                     "evidence": evidence})
+                failures = collect(record_probe)
+                quality.record(SCHEDULED, observed)
+                conn.commit()
+                if os.getenv("JARVIS_LOCAL_ONLY") != "1":
+                    codex = CodexMissions(database.parent, ROOT, lambda _query: [])
+                    enqueue_confirmed(failures, prior, codex, enabled=True,
+                                      paused=lambda: database.with_name("intelligence.pause").exists())
             # Isolated one-shot pilot, never active for test probes or when no owner approval is stored.
             if probe is None:
                 from mission_layer import agenda_tick
